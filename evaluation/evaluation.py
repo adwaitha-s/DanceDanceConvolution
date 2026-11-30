@@ -6,6 +6,7 @@ import csv
 import errno
 import json
 import logging
+import os
 import re
 import shutil
 import socket
@@ -27,8 +28,13 @@ from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / "assets"
+# The dance app's runs, so a review can open the same video the AI analyzed.
+APP_RUNS = Path(os.environ.get("DDC_RUNS_DIR") or ROOT.parent / "runs")
 RUN_ID = re.compile(r"run-\d{8}-\d{6}-[a-f0-9]{8}")
-NOTE_FIELDS = ("timestamp", "comment", "frame", "id")
+APP_RUN_ID = re.compile(r"\d{8}-\d{6}")
+NOTE_FIELDS = ("timestamp", "comment", "frame", "id", "reviewer", "dancer", "category", "app_run")
+# The first four are the app's body regions (ddc.skeleton.GROUPS), so notes line up with its feedback.
+CATEGORIES = ("Arms", "Legs", "Torso", "Head", "Timing", "Spacing", "Whole body", "Other")
 app = FastAPI(title="DanceDanceConvolution Evaluation", docs_url=None, redoc_url=None)
 app.mount("/assets", StaticFiles(directory=ASSETS), name="assets")
 
@@ -98,7 +104,9 @@ def prepare_video(source: Path, folder: Path) -> tuple[list[int], dict]:
 
 def read_notes(folder: Path) -> list[dict]:
     with (folder / "notes.csv").open(encoding="utf-8-sig", newline="") as f:
-        return [dict(row, frame=int(row["frame"])) for row in csv.DictReader(f)]
+        # Reviews saved before reviewer/dancer/category existed read those as blank.
+        return [{**{field: "" for field in NOTE_FIELDS}, **{k: v or "" for k, v in row.items()},
+                 "frame": int(row["frame"])} for row in csv.DictReader(f)]
 
 
 def write_notes(folder: Path, notes: list[dict]) -> None:
@@ -125,27 +133,93 @@ def list_runs():
     return sorted(runs, key=lambda run: run["created"], reverse=True)
 
 
+def publish_run(name: str, fill_source, **extra) -> dict:
+    """Create a run folder; publish it only once the preview, index and CSV all exist."""
+    now = datetime.now().astimezone()
+    run_id = f"run-{now:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+    with tempfile.TemporaryDirectory(prefix=".import-", dir=ROOT) as staging:
+        folder = Path(staging)
+        source = fill_source(folder)
+        starts, info = prepare_video(source, folder)
+        run = dict(id=run_id, filename=name, created=now.isoformat(), size=source.stat().st_size,
+                   **info, **extra)
+        write_json(folder / "run.json", run)
+        write_json(folder / "frames.json", starts)
+        write_notes(folder, [])
+        folder.rename(ROOT / run_id)
+    return run
+
+
 @app.post("/api/runs", status_code=201)
 def upload_run(video: UploadFile):
     name = Path((video.filename or "video").replace("\\", "/")).name
     extension = Path(name).suffix.lower()
     if not re.fullmatch(r"\.[a-z0-9]{1,8}", extension):
         extension = ".video"
-    now = datetime.now().astimezone()
-    run_id = f"run-{now:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
-    # Publish only after the original, preview, index and CSV all exist.
-    with tempfile.TemporaryDirectory(prefix=".import-", dir=ROOT) as staging:
-        folder = Path(staging)
+
+    def copy_upload(folder: Path) -> Path:
         source = folder / f"source{extension}"
         with source.open("wb") as dest:
             shutil.copyfileobj(video.file, dest, length=1024 * 1024)
-        starts, info = prepare_video(source, folder)
-        run = dict(id=run_id, filename=name, created=now.isoformat(), size=source.stat().st_size, **info)
-        write_json(folder / "run.json", run)
-        write_json(folder / "frames.json", starts)
-        write_notes(folder, [])
-        folder.rename(ROOT / run_id)
-    return run
+        return source
+
+    return publish_run(name, copy_upload)
+
+
+def app_run_source(folder: Path) -> Path | None:
+    """The original video the dance app saved for this run, if any."""
+    return next((p for p in sorted(folder.glob("source.*")) if p.is_file()), None)
+
+
+def app_run_dancers(folder: Path) -> int:
+    """How many people the app's reviewer marked as dancers (0 if not reviewed)."""
+    try:
+        with (folder / "labels.csv").open(encoding="utf-8", newline="") as f:
+            return sum(row.get("label") == "dancer" for row in csv.DictReader(f))
+    except OSError:
+        return 0
+
+
+def linked_runs() -> dict[str, str]:
+    """App run name -> the review run already made for it."""
+    return {run["app_run"]: run["id"] for run in reversed(list_runs()) if run.get("app_run")}
+
+
+@app.get("/api/app-runs")
+def list_app_runs():
+    """The dance app's analyzed videos, newest first, so they can be reviewed in place."""
+    linked = linked_runs()
+    found = []
+    folders = sorted(APP_RUNS.iterdir(), reverse=True) if APP_RUNS.is_dir() else []
+    for folder in folders:
+        source = app_run_source(folder) if APP_RUN_ID.fullmatch(folder.name) else None
+        if source is None:
+            continue
+        try:
+            meta = read_json(folder / "meta.json")
+        except (OSError, ValueError):
+            meta = {}
+        found.append(dict(name=folder.name, video=meta.get("video") or source.name,
+                          duration_s=meta.get("duration_s"), dancers=app_run_dancers(folder),
+                          review=linked.get(folder.name)))
+    return found
+
+
+@app.post("/api/app-runs/{name}")
+def review_app_run(name: str):
+    """Open the app's run for review: reuse its review run, or make one without copying the video."""
+    folder = APP_RUNS / name
+    source = app_run_source(folder) if APP_RUN_ID.fullmatch(name) and folder.is_dir() else None
+    if source is None:
+        raise HTTPException(404, "That run from the dance app has no saved video.")
+    existing = linked_runs().get(name)
+    if existing:
+        return read_json(ROOT / existing / "run.json")
+    try:
+        video = read_json(folder / "meta.json").get("video") or source.name
+    except (OSError, ValueError):
+        video = source.name
+    return publish_run(video, lambda _: source, app_run=name, dancers=app_run_dancers(folder))
 
 
 @app.get("/api/runs/{run_id}")
@@ -169,6 +243,9 @@ def download_notes(run_id: str):
 class Note(BaseModel):
     frame: int = Field(ge=1)
     comment: str = Field(min_length=1)
+    reviewer: str = Field("", max_length=80)
+    dancer: str = Field("", max_length=80)
+    category: str = ""
 
 
 @app.put("/api/runs/{run_id}/notes/{note_id}")
@@ -178,22 +255,48 @@ def save_note(run_id: str, note_id: UUID, note: Note):
     comment = note.comment.strip()
     if not comment or note.frame > len(starts):
         raise HTTPException(422, "Select a frame and enter a comment.")
+    if note.category and note.category not in CATEGORIES:
+        raise HTTPException(422, "Choose a category from the list.")
+    app_run = read_json(folder / "run.json").get("app_run", "")
     with FileLock(str(folder / ".notes.lock")):
         notes = read_notes(folder)
         existing = next((row for row in notes if row["id"] == str(note_id)), None)
         if existing is not None:
             if existing["frame"] != note.frame:
                 raise HTTPException(409, "This note belongs to a different frame.")
-            existing["comment"] = comment
+            # The reviewer stays whoever wrote the note first.
+            existing.update(comment=comment, dancer=note.dancer.strip(), category=note.category)
         else:
             notes.append(dict(id=str(note_id), frame=note.frame,
-                              timestamp=timestamp(starts[note.frame - 1]), comment=comment))
+                              timestamp=timestamp(starts[note.frame - 1]), comment=comment,
+                              reviewer=note.reviewer.strip(), dancer=note.dancer.strip(),
+                              category=note.category, app_run=app_run))
         notes.sort(key=lambda row: row["frame"])
         try:
             write_notes(folder, notes)
         except PermissionError as exc:
             raise HTTPException(409, "Close notes.csv in your spreadsheet editor and try saving again.") from exc
     return notes
+
+
+@app.delete("/api/runs/{run_id}/notes/{note_id}")
+def delete_note(run_id: str, note_id: UUID):
+    folder = run_folder(run_id)
+    with FileLock(str(folder / ".notes.lock")):
+        notes = read_notes(folder)
+        kept = [row for row in notes if row["id"] != str(note_id)]
+        if len(kept) == len(notes):
+            raise HTTPException(404, "This note was already deleted.")
+        try:
+            write_notes(folder, kept)
+        except PermissionError as exc:
+            raise HTTPException(409, "Close notes.csv in your spreadsheet editor and try again.") from exc
+    return kept
+
+
+@app.get("/api/categories")
+def categories():
+    return list(CATEGORIES)
 
 
 def evaluation_is_running(host: str, port: int) -> bool:

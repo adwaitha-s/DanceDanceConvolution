@@ -79,6 +79,9 @@
           <div class="panel-heading">
             <div class="title-row"><h2 id="notes-title">Notes</h2><span id="note-count" class="count">0</span><a id="csv" hidden>Download CSV</a></div>
             <p>Be specific with commenting on fixes for individual dancers or the group as a whole.</p>
+            <label class="reviewer" for="reviewer">Your name
+              <input id="reviewer" autocomplete="name" maxlength="80" placeholder="Who is reviewing?">
+            </label>
           </div>
           <div id="notes" class="notes-list"></div>
           <form id="composer">
@@ -87,6 +90,11 @@
               <span class="time-badge"><svg><use href="#i-clock"/></svg><span id="note-time">At 00:00.000</span></span>
             </div>
             <textarea id="comment" rows="3" placeholder="Write a note for this frame…" disabled></textarea>
+            <div class="tags">
+              <label>Dancer<input id="dancer" list="dancer-options" maxlength="80" placeholder="Whole group" disabled></label>
+              <label>Category<select id="category" disabled><option value="">Choose…</option></select></label>
+              <datalist id="dancer-options"></datalist>
+            </div>
             <div class="save-hint"><span id="hint">Upload a video to add a note.</span><button id="cancel" type="button" hidden>Cancel edit</button></div>
             <button id="save" class="save" disabled><svg><use href="#i-comment"/></svg><span>Save comment</span></button>
           </form>

@@ -130,3 +130,12 @@ textarea:disabled { background: #fafafb; }
   .frame-controls { gap: 0; }
   .panel-heading, #composer { padding: 16px; }
 }
+
+.reviewer { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 10px; margin-top: 10px; font-size: 12px; font-weight: 600; color: var(--muted, #5b6170); }
+.reviewer input, .tags input, .tags select { font: inherit; font-weight: 400; font-size: 13px; padding: 7px 9px; border: 1px solid #d5d8e0; border-radius: 8px; background: #fff; color: inherit; min-width: 0; }
+.reviewer input:invalid, .reviewer.missing input { border-color: #d9534f; }
+.tags { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+.tags label { display: grid; gap: 4px; font-size: 12px; font-weight: 600; color: var(--muted, #5b6170); }
+.note-meta { grid-column: 2; margin: 2px 0 0; font-size: 12px; color: var(--muted, #5b6170); }
+.note-actions { grid-column: 2; display: flex; gap: 12px; }
+.note-actions .delete { color: #c0392b; }

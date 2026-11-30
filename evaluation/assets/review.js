@@ -24,7 +24,11 @@ function status(message = "", error = false) {
 }
 
 async function request(path, options) {
-  const res = await fetch("/api/runs" + path, options);
+  return api("/api/runs" + path, options);
+}
+
+async function api(url, options) {
+  const res = await fetch(url, options);
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     throw new Error(typeof data.detail === "string" ? data.detail : "The request failed. Please try again.");
@@ -42,12 +46,16 @@ function buttonIcon(id, icon, label, shortcut = "") {
 function controls() {
   const active = ready && !busy;
   const draft = drafts.get(run?.id);
-  for (const id of ["play", "volume", "fullscreen", "scrub", "speed", "comment"]) el(id).disabled = !active;
+  for (const id of ["play", "volume", "fullscreen", "scrub", "speed", "comment", "dancer", "category"]) {
+    el(id).disabled = !active;
+  }
   el("prev").disabled = !active || frame <= 0;
   el("next").disabled = !active || frame >= run.frames.length - 1;
   el("upload").disabled = busy;
   el("runs").disabled = busy;
-  el("save").disabled = !active || !draft?.text.trim();
+  const named = !!el("reviewer").value.trim();
+  el("reviewer").closest(".reviewer").classList.toggle("missing", !named && !!draft?.text.trim());
+  el("save").disabled = !active || !draft?.text.trim() || !named;
   el("cancel").hidden = !draft?.editing;
   el("cancel").disabled = busy;
   el("save").querySelector("span").textContent = draft?.editing ? "Save changes" : "Save comment";
@@ -73,7 +81,8 @@ function updateComposer() {
   const draft = drafts.get(run.id);
   const time = clock(run.frames[draft?.frame ?? frame]);
   el("note-time").textContent = "At " + time;
-  el("hint").textContent = "Comment will be saved at " + time;
+  el("hint").textContent = el("reviewer").value.trim() ? "Comment will be saved at " + time
+    : "Enter your name above to save comments.";
 }
 
 function setFrame(index) {
@@ -172,6 +181,8 @@ function editNote(note) {
   goTo(note.frame - 1);
   drafts.set(run.id, {id: note.id, editing: true, frame, text: note.comment});
   el("comment").value = note.comment;
+  el("dancer").value = note.dancer || "";
+  el("category").value = note.category || "";
   updateComposer();
   controls();
   el("comment").focus();
@@ -205,11 +216,22 @@ function showNotes() {
     const body = document.createElement("p");
     body.className = "note-text";
     body.textContent = note.comment;
+    const meta = document.createElement("p");
+    meta.className = "note-meta";
+    meta.textContent = [note.dancer, note.category, note.reviewer && "by " + note.reviewer]
+      .filter(Boolean).join(" · ");
     const edit = document.createElement("button");
     edit.className = "edit";
     edit.textContent = "Edit comment";
     edit.onclick = () => editNote(note);
-    row.append(stamp, body, edit);
+    const remove = document.createElement("button");
+    remove.className = "edit delete";
+    remove.textContent = "Delete";
+    remove.onclick = () => deleteNote(note);
+    const actions = document.createElement("div");
+    actions.className = "note-actions";
+    actions.append(edit, remove);
+    row.append(stamp, body, ...(meta.textContent ? [meta] : []), actions);
     notes.append(row);
     if (!rowsByFrame.has(i)) {
       rowsByFrame.set(i, []);
@@ -226,17 +248,48 @@ function showNotes() {
   }
 }
 
+function deleteNote(note) {
+  if (busy || !confirm("Delete this note at " + note.timestamp + "? This can't be undone.")) return;
+  whileBusy(async () => {
+    run.notes = await request("/" + run.id + "/notes/" + note.id, {method: "DELETE"});
+    if (drafts.get(run.id)?.id === note.id) {
+      drafts.delete(run.id);
+      el("comment").value = "";
+    }
+    showNotes();
+    updateComposer();
+    status("Note deleted.");
+  }, "Deleting note…");
+}
+
 async function listRuns() {
-  const runs = await request("");
+  const [runs, appRuns] = await Promise.all([request(""), api("/api/app-runs").catch(() => [])]);
   const menu = el("runs");
-  const placeholder = new Option(runs.length ? "Select a saved run" : "No saved runs yet", "");
+  const placeholder = new Option(runs.length || appRuns.length ? "Select a video" : "No saved runs yet", "");
   placeholder.disabled = true;
   menu.replaceChildren(placeholder);
-  for (const item of runs) {
-    const when = new Date(item.created).toLocaleString();
-    menu.add(new Option(item.filename + " · " + when + " · " + item.id.slice(-8), item.id));
+  // Videos the dance app analyzed, reviewed in place so notes pair with its feedback.
+  const fromApp = document.createElement("optgroup");
+  fromApp.label = "From the dance app";
+  for (const item of appRuns) {
+    const when = item.name.replace(/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2}).*/, "$2/$3 $4:$5");
+    const label = item.video + " · " + when + (item.review ? " · reviewed" : "");
+    fromApp.append(new Option(label, item.review || "app:" + item.name));
   }
+  const uploads = document.createElement("optgroup");
+  uploads.label = "Uploaded here";
+  for (const item of runs.filter(r => !r.app_run)) {
+    const when = new Date(item.created).toLocaleString();
+    uploads.append(new Option(item.filename + " · " + when + " · " + item.id.slice(-8), item.id));
+  }
+  for (const group of [fromApp, uploads]) if (group.children.length) menu.append(group);
   menu.value = run?.id || "";
+}
+
+function dancerChoices(count) {
+  const options = el("dancer-options");
+  options.replaceChildren(new Option("Whole group"));
+  for (let i = 1; i <= count; i++) options.append(new Option("Dancer " + i));
 }
 
 async function openRun(id) {
@@ -257,6 +310,7 @@ async function openRun(id) {
   el("csv").hidden = false;
   el("scrub").max = Math.max(1, run.frames[run.frames.length - 1]);
   el("comment").value = drafts.get(id)?.text || "";
+  dancerChoices(run.dancers || 0);
   showNotes();
   setFrame(0);
   installVideo();
@@ -277,7 +331,21 @@ el("file").onchange = () => {
     await openRun(saved.id);
   }, "Preparing " + file.name + "…");
 };
-el("runs").onchange = () => whileBusy(() => openRun(el("runs").value), "Opening run…");
+el("runs").onchange = () => {
+  const choice = el("runs").value;
+  if (!choice.startsWith("app:")) return whileBusy(() => openRun(choice), "Opening run…");
+  whileBusy(async () => {
+    const made = await api("/api/app-runs/" + choice.slice(4), {method: "POST"});
+    await listRuns();
+    await openRun(made.id);
+  }, "Preparing a preview of this video (the original isn't copied)…");
+};
+el("reviewer").value = (() => { try { return localStorage.getItem("ddc-reviewer") || ""; } catch { return ""; } })();
+el("reviewer").oninput = () => {
+  try { localStorage.setItem("ddc-reviewer", el("reviewer").value.trim()); } catch {}
+  if (run) updateComposer();
+  controls();
+};
 el("play").onclick = togglePlay;
 el("prev").onclick = () => goTo(frame - 1);
 el("next").onclick = () => goTo(frame + 1);
@@ -305,6 +373,8 @@ el("comment").oninput = () => {
 el("cancel").onclick = () => {
   drafts.delete(run.id);
   el("comment").value = "";
+  el("dancer").value = "";
+  el("category").value = "";
   updateComposer();
   controls();
 };
@@ -315,11 +385,14 @@ el("composer").onsubmit = event => {
   whileBusy(async () => {
     const saved = await request("/" + run.id + "/notes/" + draft.id, {
       method: "PUT", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({frame: draft.frame + 1, comment: draft.text})
+      body: JSON.stringify({frame: draft.frame + 1, comment: draft.text, reviewer: el("reviewer").value,
+                            dancer: el("dancer").value, category: el("category").value})
     });
     run.notes = saved;
     drafts.delete(run.id);
     el("comment").value = "";
+    el("dancer").value = "";
+    el("category").value = "";
     showNotes();
     rowsByFrame.get(draft.frame)?.at(-1)?.scrollIntoView({block: "nearest"});
     updateComposer();
@@ -344,4 +417,8 @@ document.addEventListener("keydown", event => {
 });
 
 showNotes();
-whileBusy(listRuns);
+whileBusy(async () => {
+  const names = await api("/api/categories");
+  for (const name of names) el("category").add(new Option(name, name));
+  await listRuns();
+});
