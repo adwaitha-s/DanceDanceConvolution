@@ -526,11 +526,38 @@ def refresh(runs_dir, train=True, epochs=60, import_excel=True, export=True, rev
         state["lstm_samples"] = len(samples)
         payload = {"state": state, "features": [s.__dict__ for s in FEATURES],
                    "model": model, "runs": runs, "lstm": report if current else None}
-        store.save_snapshot(payload, fingerprint, checkpoint if current else None)
+        saved_checkpoint = checkpoint if current else None
+        new_model = bool(model) and not store.model_saved(fingerprint, saved_checkpoint is not None)
+        store.save_snapshot(payload, fingerprint, saved_checkpoint)
+        if new_model:
+            state["backup"] = backup_after_training(root, store)
         if export:
             _export_database(root, store)
         state["excel_sync"] = store.sync_status()
         return state
+
+
+BACKUP_DIR_ENV = "DDC_TRAINING_BACKUP_DIR"
+BACKUPS_KEPT = 20
+
+
+def backup_after_training(root, store, keep=BACKUPS_KEPT):
+    """Copy the database after a new model version, so one lost file can't lose the model.
+
+    Backups go to ``$DDC_TRAINING_BACKUP_DIR`` (e.g. a shared Drive folder) or
+    ``<runs>/training_backups``; only the newest ``keep`` are kept there. A failed backup
+    is reported, never raised: the model is already saved in the live database.
+    """
+    folder = Path(os.environ.get(BACKUP_DIR_ENV) or Path(root) / "training_backups")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+    try:
+        path = store.backup(folder / f"{Path(DATABASE).stem}-{stamp}.sqlite3")
+        old = sorted(folder.glob(f"{Path(DATABASE).stem}-*.sqlite3"))[:-keep]
+        for stale in old:
+            stale.unlink()
+        return {"status": "saved", "path": str(path)}
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return {"status": "failed", "error": str(exc), "folder": str(folder)}
 
 
 def predict_run(runs_dir, run_name, merge_groups=None):
@@ -629,6 +656,10 @@ def refresh_after_review(runs_dir):
         sync = state.get("excel_sync") or {}
         if sync.get("status") == "pending":
             note += f" Excel update pending: {sync.get('error', '')}. Close the workbook and retry export."
+        backup = state.get("backup") or {}
+        if backup.get("status") == "failed":
+            note += (f" The new model is saved, but its backup to {backup['folder']} failed: "
+                     f"{backup['error']}.")
         return note
     except (OSError, ValueError, RuntimeError, ImportError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
         return f" Training refresh needs attention: {exc}"
