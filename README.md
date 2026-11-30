@@ -169,6 +169,15 @@ latest model snapshot. `model_versions`, `review_batches`, `snapshots`,
 uses SQLite's backup API and requires a new destination file. Back up the
 run folders separately to preserve videos and pose arrays.
 
+Backups also happen automatically: whenever a refresh saves a model version the
+database did not have yet (a new LASSO fit or a newly trained LSTM checkpoint),
+the database is copied to `runs/training_backups/` as
+`lasso_lstm_training-<UTC time>.sqlite3`, and only the newest 20 are kept.
+`runs/` is not in git, so set `DDC_TRAINING_BACKUP_DIR` to a shared folder
+(for example a synced Google Drive folder) to keep the copies off the training
+laptop. A failed backup never blocks training; the review note says it failed.
+To restore, stop the app and copy a backup over `runs/lasso_lstm_training.sqlite3`.
+
 ## Comparing dancers
 
 ### Deviation reference (step 2)

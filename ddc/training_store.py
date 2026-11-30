@@ -223,6 +223,13 @@ class TrainingStore:
                              (fingerprint,)).fetchone()
             return (json.loads(row[0]) if row[0] else None, row[1]) if row else (None, None)
 
+    def model_saved(self, fingerprint, with_checkpoint=False):
+        """Whether this model version (and, if asked, its LSTM checkpoint) is already stored."""
+        with self.connect() as db:
+            row = db.execute("SELECT checkpoint IS NOT NULL FROM model_versions WHERE fingerprint=?",
+                             (fingerprint,)).fetchone()
+        return row is not None and (bool(row[0]) or not with_checkpoint)
+
     def save_snapshot(self, payload, fingerprint, checkpoint=None, update_state=True):
         """Commit state, model, weights, values and predictions together or not at all."""
         stable = json.loads(encode(payload))

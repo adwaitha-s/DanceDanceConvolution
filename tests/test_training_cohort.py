@@ -71,6 +71,9 @@ def test_fifteen_validated_runs_freeze_training_and_later_predictions_are_read_o
     assert rolling["runs"] == ["clip00", "clip01"]
     assert not rolling["frozen"]
     assert trained == [2]
+    backups = tmp_path / "training_backups"
+    assert rolling["backup"]["status"] == "saved"
+    assert len(list(backups.glob("*.sqlite3"))) == 1   # a new model is backed up right away
 
     for index in range(2, 16):
         run = _validated_run(training, tmp_path, f"clip{index:02d}", index % 2)
@@ -80,6 +83,7 @@ def test_fifteen_validated_runs_freeze_training_and_later_predictions_are_read_o
     assert final["status"] == "trained"
     assert final["membership_closed"] and final["frozen"]
     assert trained == [2, 15]
+    assert len(list(backups.glob("*.sqlite3"))) == 2
     fits_before = len(fits)
     store = TrainingStore(tmp_path)
     with store.connect() as db:
@@ -89,6 +93,7 @@ def test_fifteen_validated_runs_freeze_training_and_later_predictions_are_read_o
     # The sixteenth reviewed video may be classified, but cannot update the cohort.
     training.register_run(tmp_path, "clip15")
     assert training.refresh(tmp_path, import_excel=False, export=False)["runs"] == final["runs"]
+    assert len(list(backups.glob("*.sqlite3"))) == 2   # same model again: no extra copy
     model, predictions = training.predict_run(tmp_path, "clip15")
     assert model["feature_ids"] == PREDICTOR_IDS[:5]
     assert predictions[0]["dancer_probability"] == .8
