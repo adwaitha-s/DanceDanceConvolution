@@ -65,7 +65,8 @@ def review_is_current(run_dir: Path) -> bool:
 
 
 def validate_checklist(runs_dir: str | Path, run_name: str, selected_track_ids: list[int],
-                       predicted: list[dict], merge_groups=None, review_action="saved_review") -> dict:
+                       predicted: list[dict], merge_groups=None, review_action="saved_review",
+                       prediction_model=None) -> dict:
     """Save reviewed dancer labels against the displayed, merged track IDs."""
     runs_dir = Path(runs_dir)
     run_dir = runs_dir / run_name
@@ -104,5 +105,6 @@ def validate_checklist(runs_dir: str | Path, run_name: str, selected_track_ids: 
     from .training import refresh_after_review, signature, _write
     _write(run_dir / "training_review.json", {"signature": signature(run_dir),
            "reviewed_at": datetime.now(timezone.utc).isoformat(), "source": "UI"})
-    training_note = refresh_after_review(runs_dir)
+    prediction = (prediction_model, predicted) if prediction_model else None
+    training_note = refresh_after_review(runs_dir, run_name, prediction)
     return {"validation": validation, "training_note": training_note}

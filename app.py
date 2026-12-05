@@ -27,6 +27,7 @@ import numpy as np
 
 from ddc.analyze import _save_source_video, analyze_run, detect_tracks
 from ddc.coaching import SCORE_EXPLANATION, feedback_moments, joint_feedback, key_moments
+from ddc.evaluation import evaluation_note
 from ddc.overlay_cache import render_dancer_overlay
 from ddc.feature_registry import validate_checklist, load_merges, review_is_current
 from ddc import identity
@@ -194,11 +195,14 @@ def run_analysis(video_path: str, model_choice: str, track: bool, num_people: in
         learned = initialize_predictions(run_dir)
         if learned:
             note += f" Saved merge learning joined {sum(len(g) - 1 for g in learned)} duplicate track(s)."
-    progress(1, desc="Pose analysis complete")
     if model_choice == MODEL_MEDIAPIPE:
+        progress(.98, desc="Recording predictor evaluation...")
+        note += evaluation_note(RUNS_DIR, run_dir.name)
         note += (" MediaPipe output is tracking-only: use the files below, or analyze with "
                  "RTMW or YOLO to compare dancers.")
+        progress(1, desc="Pose analysis complete")
         return str(out_video), str(out_jsonl), note, gr.skip(), None
+    progress(1, desc="Pose analysis complete")
     return str(out_video), str(out_jsonl), note, _runs_update(run_dir.name), run_dir.name
 
 
@@ -234,12 +238,17 @@ def _predict_people(run_name, groups, tracks):
     methods = sorted({item.get("method") or model.get("prediction_method") or "LASSO"
                       for item in predictions})
     method_note = ", ".join(methods) if methods else model.get("prediction_method", "LASSO")
+    blend = model.get("ensemble")
+    blend_note = (f" Blend weights are {blend['lasso_weight']:.0%} LASSO and "
+                  f"{blend['lstm_weight']:.0%} LSTM." if blend and "Weighted LASSO + LSTM" in methods else "")
     note = (f"Automatic checklist: {len(selected)} predicted dancer(s). Top-five model has "
             f"{model['reviewed_tracks']} validated track labels across {len(model['runs'])} run(s). "
-            f"Predictions use {method_note} from the saved model. "
+            f"Predictions use {method_note} from the saved model.{blend_note} "
             f"The selected LASSO features and standardized weights are: {weights}. "
             "Compare confirms the original predictions unless you first Save reviewed labels. "
             "Save records checklist corrections.")
+    if model.get("evaluation_eligible") and load_merges(RUNS_DIR / run_name) == (groups or []):
+        note += evaluation_note(RUNS_DIR, run_name, (model, predictions))
     return selected, note.strip()
 
 
@@ -268,10 +277,12 @@ def _show_people(run_name, groups, progress=None):
     Merging renumbers the people, so predictions are recomputed for the new numbering and
     any earlier save/validation state is dropped.
     """
+    folder = RUNS_DIR / run_name
     try:
-        tracks = detect_tracks(RUNS_DIR / run_name, merge_groups=groups or None)
+        tracks = detect_tracks(folder, merge_groups=groups or None)
     except ValueError as e:
-        raise gr.Error(str(e))
+        note = evaluation_note(RUNS_DIR, run_name) if load_merges(folder) == (groups or []) else ""
+        raise gr.Error(f"{e}{note}") from e
     labels = [tr.label for tr in tracks]
     _LAST["track_run"] = run_name
     _LAST["track_labels"] = labels
@@ -283,7 +294,6 @@ def _show_people(run_name, groups, progress=None):
         progress(0.5, desc="Predicting dancers...")
     selected, note = _predict_people(run_name, groups, tracks)
     # Reopening a reviewed run must not let Compare overwrite saved corrections.
-    folder = RUNS_DIR / run_name
     if ((folder / "labels.csv").exists() and load_merges(folder) == (groups or [])
             and review_is_current(folder)):
         saved = load_labels(folder / "labels.csv")
@@ -568,7 +578,7 @@ def save_review(run_name, track_choice, progress=gr.Progress()):
     progress(.25, desc="Saving reviewed dancer labels...")
     try:
         outcome = validate_checklist(RUNS_DIR, run_name, selected, _LAST.get("predictions", []),
-                                     merge_groups=_LAST.get("merges"))
+                                     merge_groups=_LAST.get("merges"), prediction_model=_LAST.get("model"))
         _LAST["saved_selection"] = frozenset(selected)
         _LAST["saved_validation"] = outcome["validation"]
         workbook_note = outcome.get("registry_note", "")
@@ -597,10 +607,14 @@ def _validate_comparison(run_name, selected):
     baseline = [p["track_id"] for p in predictions if p["predicted_label"] == "dancer"]
     try:
         outcome = validate_checklist(RUNS_DIR, run_name, baseline, predictions,
-                                     merge_groups=_LAST.get("merges"), review_action="compare_confirmed")
+                                     merge_groups=_LAST.get("merges"), review_action="compare_confirmed",
+                                     prediction_model=_LAST.get("model"))
         _LAST["saved_selection"] = frozenset(baseline)
         _LAST["saved_validation"] = outcome["validation"]
-        note = " Predictor labels validated all correct; 0 corrections."
+        if (_LAST.get("model") or {}).get("evaluation_eligible"):
+            note = " Predictor selections used for comparison. Save reviewed labels to score accuracy."
+        else:
+            note = " Predictor labels validated all correct; 0 corrections."
         if current != frozenset(baseline):
             note += " Unsaved checklist edits were not recorded."
         return note + outcome.get("registry_note", "") + outcome.get("training_note", "")

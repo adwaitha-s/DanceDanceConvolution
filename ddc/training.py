@@ -23,13 +23,17 @@ import numpy as np
 from .dancer_features import load_labels
 from .feature_inventory import collect_feature_inventory
 from .feature_registry import load_merges, review_is_current
-from .lasso_training import fit_lasso, score
-from .skeleton_lstm import middle_sequences, train_lstm, predict_lstm, select_sequences, INPUT_VERSION, STEPS
+from .lasso_training import fit_lasso, score, fit_calibration, dancer_probability
+from .skeleton_lstm import (middle_sequences, track_sequences, train_lstm, predict_lstm,
+                            select_sequences, TRACK_INPUT_VERSION)
 from .training_features import FEATURES, FEATURE_IDS, PREDICTOR_IDS
 from .training_store import DATABASE, LEGACY_DATABASE, TrainingStore, is_armed
 
 WORKBOOK = "lasso_lstm_registry.xlsx"
 COHORT_TARGET = 15
+ENSEMBLE_VERSION = 2
+EQUAL_WEIGHT = .5
+DANCER_THRESHOLD = .5
 
 
 def _write(path, data):
@@ -223,23 +227,145 @@ def _feature_rows(run, merges, sig):
 
 def _sequences(run, merges, sig):
     folder = run / "training"
-    metadata, data = folder / "feature_preprocessing.json", folder / "middle_5s_features.npz"
+    metadata, data = folder / "track_feature_preprocessing.json", folder / "track_features.npz"
     if metadata.exists() and data.exists():
         crop = json.loads(metadata.read_text(encoding="utf-8"))
-        if (crop.get("signature") == sig and crop.get("input_version") == INPUT_VERSION
+        if (crop.get("signature") == sig and crop.get("input_version") == TRACK_INPUT_VERSION
                 and crop.get("feature_ids") == list(PREDICTOR_IDS)):
             with np.load(data, allow_pickle=False) as saved:
-                tracks = {int(tid): {"sequence": seq, "coverage": float(coverage),
+                sequences = np.split(saved["x"], np.cumsum(saved["lengths"])[:-1])
+                tracks = {int(tid): {"sequence": seq, "input_version": TRACK_INPUT_VERSION,
                                     "feature_ids": list(PREDICTOR_IDS)}
-                          for tid, seq, coverage in zip(saved["track_ids"], saved["x"], saved["coverage"])}
+                          for tid, seq in zip(saved["track_ids"], sequences)}
             return tracks, crop
-    tracks, crop = middle_sequences(run, merges)
+    tracks, crop = track_sequences(run, merges)
     folder.mkdir(exist_ok=True)
-    np.savez_compressed(data, x=np.stack([s["sequence"] for s in tracks.values()]) if tracks
-                       else np.empty((0, STEPS, len(PREDICTOR_IDS)), np.float32),
-                       track_ids=np.asarray(list(tracks)), coverage=np.asarray([s["coverage"] for s in tracks.values()]))
+    sequences = [s["sequence"] for s in tracks.values()]
+    np.savez_compressed(data, x=np.concatenate(sequences) if sequences
+                       else np.empty((0, len(PREDICTOR_IDS)), np.float32),
+                       track_ids=np.asarray(list(tracks)), lengths=[len(seq) for seq in sequences])
     _write(metadata, {**crop, "signature": sig})
     return tracks, crop
+
+
+def _weighted_probability(lasso, lstm, lasso_weight):
+    return lasso if lstm is None else lasso_weight * lasso + (1 - lasso_weight) * lstm
+
+
+def _next_lasso_weight(evidence):
+    """Maximize reviewed accuracy, then favor higher probability of the reviewed class."""
+    labels, lasso, lstm = np.asarray(evidence).T
+
+    def rank(weight):
+        dancer = _weighted_probability(lasso, lstm, weight)
+        correct = (dancer >= DANCER_THRESHOLD) == labels
+        reviewed_probability = np.where(labels == 1, dancer, 1 - dancer)
+        error = np.mean((1 - reviewed_probability) ** 2)
+        return int(correct.sum()), -round(float(error), 12), -abs(weight - EQUAL_WEIGHT)
+
+    # Keep at least 5% of each signal even when one model dominates early reviews.
+    return max((percent / 100 for percent in range(5, 96)), key=rank)
+
+
+def _rolling_review(run, records, candidates, prefix_runs, model, report, checkpoint, output, epochs):
+    """Generate this clip's probabilities using only earlier reviewed clips."""
+    name = run["run"]
+    earlier = [row for row in records if row["run"] in prefix_runs]
+    try:
+        if not model:
+            model = fit_lasso(earlier)
+        calibration = (model.get("ensemble") or {}).get("lasso_calibration")
+        if calibration is None:
+            calibration = fit_calibration(earlier, model)
+    except ValueError as exc:
+        return {}, str(exc)
+    features = model["feature_ids"]
+    held_out = select_sequences([sample for sample in candidates if sample["run"] == name], features)
+    trained = select_sequences([sample for sample in candidates if sample["run"] in prefix_runs], features)
+    temporal = {}
+    if held_out and {sample["label"] for sample in trained} == {0, 1}:
+        if not checkpoint:
+            report = train_lstm(trained, output, features, "rolling-review", epochs)
+            checkpoint = (output / "feature_lstm.pt").read_bytes()
+        temporal = predict_lstm(held_out, checkpoint, report["fingerprint"])
+    scores = {}
+    for row in run["tracks"]:
+        tid = row["track_id"]
+        scores[tid] = {
+            "lasso_probability": dancer_probability(score(row, model)["score"], calibration),
+            "lstm_probability": temporal.get((name, tid), {}).get("probability"),
+        }
+    return scores, "" if temporal else "No paired LASSO and LSTM probabilities"
+
+
+def _rolling_ensemble(runs, records, candidates, epochs, root, store, previous, train):
+    """Replay cohort order and reuse predictions whose inputs and earlier labels match."""
+    old_runs = {run["run"]: run for run in previous.get("runs", [])}
+    old_model = previous.get("model") or {}
+    old_ensemble = old_model.get("ensemble") or {}
+    old_report = previous.get("lstm") or {}
+    prefix = set()
+    training_key = (ENSEMBLE_VERSION, TRACK_INPUT_VERSION, epochs)
+    weight = EQUAL_WEIGHT
+    evidence = []
+    paired_clips = adaptive_correct = equal_correct = 0
+    with tempfile.TemporaryDirectory(prefix="blend-", dir=root) as work:
+        for run in runs:
+            name = run["run"]
+            review_key = hashlib.sha256(json.dumps(
+                [training_key, name, run["signature"]]).encode()).hexdigest()
+            old_run = old_runs.get(name, {})
+            old_review = old_run.get("blend_review") or {}
+            before = weight
+            if len(prefix) < 2:
+                scores, note = {}, "LASSO needs reviews from at least two earlier clips"
+            elif old_review.get("key") == review_key:
+                scores = {row["track_id"]: row["blend_prediction"] for row in old_run["tracks"]
+                          if row.get("blend_prediction")}
+                note = old_review["note"]
+            elif run["tracks"] and train:
+                use_saved = old_ensemble.get("training_key") == training_key
+                checkpoint = store.model(old_report["fingerprint"])[1] if use_saved and old_report else None
+                scores, note = _rolling_review(run, records, candidates, prefix,
+                                               old_model if use_saved else None, old_report,
+                                               checkpoint, Path(work), epochs)
+            elif not run["tracks"]:
+                scores, note = {}, "Awaiting a current complete review"
+            else:
+                scores, note = {}, "Awaiting blend training"
+            paired = 0
+            for row in run["tracks"]:
+                pair = scores.get(row["track_id"])
+                row["blend_prediction"] = None
+                if pair is None:
+                    continue
+                lasso, lstm = pair["lasso_probability"], pair["lstm_probability"]
+                probability = _weighted_probability(lasso, lstm, before)
+                row["blend_prediction"] = {"lasso_probability": lasso, "lstm_probability": lstm,
+                                           "dancer_probability": probability,
+                                           "predicted_label": "dancer" if probability >= DANCER_THRESHOLD
+                                           else "non_dancer"}
+                if lstm is not None and row["manual_label"]:
+                    actual = int(row["manual_label"] == "dancer")
+                    evidence.append((actual, lasso, lstm))
+                    paired += 1
+                    adaptive_correct += (probability >= DANCER_THRESHOLD) == actual
+                    equal_correct += (_weighted_probability(lasso, lstm, EQUAL_WEIGHT) >= DANCER_THRESHOLD) == actual
+            if paired:
+                paired_clips += 1
+                weight = _next_lasso_weight(evidence)
+            run["blend_review"] = {"key": None if note == "Awaiting blend training" else review_key,
+                                   "lasso_weight": before,
+                                   "next_lasso_weight": weight, "paired_tracks": paired, "note": note}
+            prefix.add(name)
+            training_key = hashlib.sha256(json.dumps(
+                [review_key, [(row["track_id"], row["manual_label"]) for row in run["tracks"]]],
+                sort_keys=True).encode()).hexdigest()
+    return {"version": ENSEMBLE_VERSION, "training_key": training_key,
+            "lasso_weight": weight, "lstm_weight": 1 - weight, "threshold": DANCER_THRESHOLD,
+            "validation_tracks": len(evidence), "validation_videos": paired_clips,
+            "rolling_accuracy": adaptive_correct / len(evidence) if evidence else None,
+            "equal_weight_accuracy": equal_correct / len(evidence) if evidence else None}
 
 
 def import_reviews(runs_dir, workbook=None):
@@ -354,7 +480,8 @@ def export_database(runs_dir):
         return root / WORKBOOK
 
 
-def refresh(runs_dir, train=True, epochs=60, import_excel=True, export=True, review_workbook=None):
+def refresh(runs_dir, train=True, epochs=60, import_excel=True, export=True, review_workbook=None,
+            *, fit_frozen_ensemble=False):
     root = Path(runs_dir)
     with _lock(root):
         store = TrainingStore(root)
@@ -362,17 +489,27 @@ def refresh(runs_dir, train=True, epochs=60, import_excel=True, export=True, rev
         if state is None:
             raise ValueError("Arm the fifteen-run cohort first")
         state = _normalize_state(root, state)
-        if state["frozen"]:
+        previous = store.latest_snapshot()
+        frozen_runs = {}
+        if state["frozen"] and train and fit_frozen_ensemble:
+            if (((previous.get("model") or {}).get("ensemble") or {}).get("version")
+                    != ENSEMBLE_VERSION):
+                frozen_runs = {run["run"]: run for run in previous.get("runs", [])}
+                if len(frozen_runs) != COHORT_TARGET or set(frozen_runs) != set(state["runs"]):
+                    raise ValueError("The frozen snapshot must contain exactly the fifteen cohort videos")
+        if state["frozen"] and not frozen_runs:
             state["excel_sync"] = store.sync_status()
             return state
-        _discover_runs(root, state)
-        store.save_state(state)
-        if import_excel:
-            import_reviews(root, review_workbook)
+        if not frozen_runs:
+            _discover_runs(root, state)
+            store.save_state(state)
+            if import_excel:
+                import_reviews(root, review_workbook)
         runs, records, problems, samples, inference = [], [], [], [], []
         for index, name in enumerate(state["runs"], 1):
             run = root / name
-            if not _validated_run(run, existing=True):
+            frozen_run = frozen_runs.get(name)
+            if not frozen_run and not _validated_run(run, existing=True):
                 problems.append(f"{name}: tracking identities or reviewed labels changed; validate every track again")
                 runs.append({"index": index, "run": name, "signature": "", "tracks": [],
                              "crop": {"error": "Awaiting a current complete review"}})
@@ -380,18 +517,23 @@ def refresh(runs_dir, train=True, epochs=60, import_excel=True, export=True, rev
             merges = load_merges(run)
             sig = signature(run)
             try:
-                rows = _feature_rows(run, merges, sig)
+                if frozen_run and sig != frozen_run["signature"]:
+                    raise RuntimeError(f"{name}: saved tracking identities differ from the frozen training snapshot")
+                rows = frozen_run["tracks"] if frozen_run else _feature_rows(run, merges, sig)
             except ValueError as exc:
                 rows = []
                 problems.append(f"{name}: {exc}")
             # Explicit UI/CSV inputs are ingested before fitting. Database reviews
             # survive a missing compatibility CSV, and are keyed by pose identity.
-            labels = (store.ingest_reviews(name, sig, load_labels(run / "labels.csv"),
-                                          _file_digest(run / "labels.csv"))
-                      if (run / "labels.csv").exists() and review_is_current(run)
-                      else store.reviews(name, sig))
-            if not review_is_current(run) and not labels:
-                problems.append(f"{name}: tracking identities changed; labels must be reviewed again")
+            if frozen_run:
+                labels = {r["track_id"]: int(r["manual_label"] == "dancer") for r in rows if r["manual_label"]}
+            else:
+                current_review = review_is_current(run)
+                labels = (store.ingest_reviews(name, sig, load_labels(run / "labels.csv"),
+                                              _file_digest(run / "labels.csv"))
+                          if (run / "labels.csv").exists() and current_review else store.reviews(name, sig))
+                if not current_review and not labels:
+                    problems.append(f"{name}: tracking identities changed; labels must be reviewed again")
             # Store only finite values in the JSON/Excel boundary.
             for row in rows:
                 row["manual_label"] = ("dancer" if labels[row["track_id"]] else "non_dancer") \
@@ -407,7 +549,7 @@ def refresh(runs_dir, train=True, epochs=60, import_excel=True, export=True, rev
                     if tid in sequences:
                         inference.append({**sequences[tid], "run": name, "track_id": tid})
                     if tid not in sequences:
-                        problems.append(f"{name}, track {tid}: insufficient middle-window coverage or supported feature windows")
+                        problems.append(f"{name}, track {tid}: insufficient pose coverage for LSTM feature windows")
                     elif tid in labels:
                         samples.append({**sequences[tid], "run": name, "track_id": tid,
                                         "label": labels[tid], "crop": crop})
@@ -420,6 +562,7 @@ def refresh(runs_dir, train=True, epochs=60, import_excel=True, export=True, rev
             model = fit_lasso(records)
         except ValueError as exc:
             problems.append(str(exc))
+        candidates = samples
         if model:
             candidate_keys = {(s["run"], s["track_id"]) for s in inference}
             samples = select_sequences(samples, model["feature_ids"])
@@ -431,7 +574,7 @@ def refresh(runs_dir, train=True, epochs=60, import_excel=True, export=True, rev
             samples, inference = [], []
         # Preserve the prediction actually reviewed in Dancers. A fresh model
         # score could change after this run joins the rolling training set.
-        for run in runs:
+        for run in ([] if frozen_runs else runs):
             for row in run["tracks"]:
                 row["prediction"] = None
                 row["predictor_method"] = "Unavailable"
@@ -454,10 +597,22 @@ def refresh(runs_dir, train=True, epochs=60, import_excel=True, export=True, rev
                 row["validation_status"] = ("Unreviewed" if not row["manual_label"] else
                     "Reviewed without prediction" if not predicted else
                     "Validated correct" if predicted == row["manual_label"] else "Corrected")
+        ready = model is not None and {s["label"] for s in samples} == {0, 1}
+        contributing = {s["run"] for s in samples}
+        complete = (state["membership_closed"] and len(runs) == state["target"]
+                    and contributing == {r["run"] for r in runs})
+        ensemble_failed = False
+        try:
+            ensemble = _rolling_ensemble(runs, records, candidates, epochs, root, store, previous, train)
+            if model:
+                model["ensemble"] = {**ensemble, "lasso_calibration": fit_calibration(records, model)}
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            problems.append(f"Ensemble training failed: {exc}")
+            ensemble_failed = True
         run_signatures = {r["run"]: r["signature"] for r in runs}
         fingerprint = hashlib.sha256(json.dumps({
                    "samples": [(s["run"], s["track_id"], s["label"], run_signatures[s["run"]]) for s in samples],
-                   "model": model, "epochs": epochs, "input_version": INPUT_VERSION}, sort_keys=True).encode()).hexdigest()
+                   "model": model, "epochs": epochs, "input_version": TRACK_INPUT_VERSION}, sort_keys=True).encode()).hexdigest()
         report, checkpoint = store.model(fingerprint)
         report_path = root / "training/feature_lstm_report.json"
         if report is None and report_path.exists():
@@ -466,18 +621,16 @@ def refresh(runs_dir, train=True, epochs=60, import_excel=True, export=True, rev
             if legacy.get("fingerprint") == fingerprint and checkpoint_path.exists():
                 report, checkpoint = legacy, checkpoint_path.read_bytes()
         # Unreviewed/new clips do not stop updates from the reviewed usable clips.
-        ready = model is not None and {s["label"] for s in samples} == {0, 1}
-        contributing = {s["run"] for s in samples}
-        complete = (state["membership_closed"] and len(runs) == state["target"]
-                    and contributing == {r["run"] for r in runs})
         if state["membership_closed"] and not complete:
             absent = sorted({r["run"] for r in runs} - contributing)
             problems.append("The fixed fifteen-run cohort needs usable reviewed LSTM sequences from: "
                             + ", ".join(absent))
         training_failed = False
-        if ready and train and (not checkpoint or not report or report.get("fingerprint") != fingerprint):
-            state.update(status="training", lstm_current=False)
-            store.save_state(state)
+        if ready and train and not ensemble_failed and (not checkpoint or not report
+                                                        or report.get("fingerprint") != fingerprint):
+            if not frozen_runs:
+                state.update(status="training", lstm_current=False)
+                store.save_state(state)
             try:
                 report = train_lstm(samples, root / "training", model["feature_ids"], fingerprint, epochs)
                 checkpoint = (root / "training/feature_lstm.pt").read_bytes()
@@ -508,7 +661,9 @@ def refresh(runs_dir, train=True, epochs=60, import_excel=True, export=True, rev
                 else:
                     row["lstm_status"] = ("No usable selected-feature sequence" if key not in usable_keys
                                           else "Awaiting current LSTM model")
-        if current:
+        if ensemble_failed:
+            status = "ensemble_training_failed"
+        elif current:
             status = "trained" if complete else "rolling_trained"
         elif prediction_failed:
             status = "prediction_failed"
@@ -520,8 +675,11 @@ def refresh(runs_dir, train=True, epochs=60, import_excel=True, export=True, rev
             status = "collecting" if len(runs) < state["target"] else "awaiting_review_or_data"
         state.update(status=status, problems=problems, reviewed_tracks=len(records),
                      selected_features=model["feature_ids"] if model else [],
-                     lstm_current=current, updated_at=datetime.now(timezone.utc).isoformat())
-        state["frozen"] = bool(current and complete)
+                     lstm_current=current, lstm_input_version=report.get("input_version") if current else None,
+                     updated_at=datetime.now(timezone.utc).isoformat())
+        state["frozen"] = bool(current and complete and not ensemble_failed and model.get("ensemble"))
+        if frozen_runs and not state["frozen"]:
+            raise RuntimeError("Frozen model upgrade failed: " + "; ".join(problems))
         state["lstm_runs"] = report["runs"] if current else []
         state["lstm_samples"] = len(samples)
         payload = {"state": state, "features": [s.__dict__ for s in FEATURES],
@@ -545,36 +703,34 @@ def predict_run(runs_dir, run_name, merge_groups=None):
     store = TrainingStore(root)
     # A newly reviewed cohort run may change state before its next refresh has
     # committed a snapshot. The last saved fit remains usable for inference.
-    with store.connect() as db:
-        row = db.execute("SELECT payload_json FROM snapshots WHERE id=(SELECT CAST(value AS INTEGER) "
-                         "FROM settings WHERE key='latest_snapshot')").fetchone()
-    if row is None:
+    payload = store.latest_snapshot()
+    if not payload:
         raise ValueError("No saved LASSO/LSTM training model is available yet")
-    payload = json.loads(row[0])
     model = payload.get("model")
     if not model:
         raise ValueError("Five LASSO features need validated dancer and non-dancer runs first")
     run = root / run_name
     merges = load_merges(run) if merge_groups is None else merge_groups
     rows = collect_feature_inventory(run / "tracking.jsonl", merges)
-    if not rows:
-        raise ValueError("No merged person tracks have measurable pose features")
-
+    ensemble = model.get("ensemble")
     report = payload.get("lstm") or {}
     fingerprint = report.get("fingerprint")
     lstm_predictions = {}
-    if fingerprint:
+    lstm_unavailable = "No saved LSTM checkpoint"
+    if fingerprint and rows:
         _, checkpoint = store.model(fingerprint)
         if checkpoint:
             try:
-                sequences, _ = middle_sequences(run, merges)
+                sequence_builder = track_sequences if report.get("input_version") == TRACK_INPUT_VERSION else middle_sequences
+                sequences, _ = sequence_builder(run, merges)
                 candidates = [{**sequence, "run": run_name, "track_id": tid}
                               for tid, sequence in sequences.items()]
                 selected = select_sequences(candidates, model["feature_ids"])
                 if selected:
                     lstm_predictions = predict_lstm(selected, checkpoint, fingerprint)
-            except (ImportError, OSError, RuntimeError, ValueError):
-                pass  # Short or sparse clips can still use the saved LASSO fit.
+                lstm_unavailable = "Insufficient usable pose feature windows"
+            except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                lstm_unavailable = str(exc)
 
     specs = {feature.id: feature for feature in FEATURES}
     selected_features = [{"rank": index + 1, "feature_id": fid,
@@ -589,6 +745,18 @@ def predict_run(runs_dir, run_name, merge_groups=None):
     for row in rows:
         linear = score(row, model)
         temporal = lstm_predictions.get((run_name, row["track_id"]))
+        lstm_probability = temporal["probability"] if temporal else None
+        lasso_probability = dancer_probability(linear["score"], ensemble["lasso_calibration"]) if ensemble else None
+        probability = lstm_probability
+        predicted_label = temporal["predicted_label"] if temporal else linear["predicted_label"]
+        method = "LSTM probability" if temporal else "LASSO linear score"
+        if ensemble:
+            probability = lasso_probability
+            method = "LASSO probability fallback"
+            if lstm_probability is not None:
+                probability = _weighted_probability(lasso_probability, lstm_probability, ensemble["lasso_weight"])
+                method = "Weighted LASSO + LSTM"
+            predicted_label = "dancer" if probability >= ensemble["threshold"] else "non_dancer"
         predictors = []
         for index, item in enumerate(selected_features):
             raw = row["values"].get(item["feature_id"])
@@ -601,12 +769,14 @@ def predict_run(runs_dir, run_name, merge_groups=None):
                                "score_contribution": linear["contributions"][index]})
         predictions.append({
             "track_id": int(row["track_id"]), "frames_present": int(row["frames_present"]),
-            "predicted_label": temporal["predicted_label"] if temporal else linear["predicted_label"],
-            "dancer_probability": temporal["probability"] if temporal else None,
-            "lstm_probability": temporal["probability"] if temporal else None,
+            "predicted_label": predicted_label, "dancer_probability": probability,
+            "lasso_probability": lasso_probability, "lstm_probability": lstm_probability,
             "lstm_label": temporal["predicted_label"] if temporal else None,
-            "lasso_score": linear["score"], "lasso_label": linear["predicted_label"],
-            "method": "LSTM probability" if temporal else "LASSO linear score",
+            "lstm_status": "Scored" if temporal else lstm_unavailable,
+            "lasso_score": linear["score"],
+            "lasso_label": ("dancer" if lasso_probability >= .5 else "non_dancer")
+            if ensemble else linear["predicted_label"],
+            "method": method,
             "top_predictors": predictors,
         })
     summary = {"feature_ids": list(model["feature_ids"]),
@@ -615,15 +785,31 @@ def predict_run(runs_dir, run_name, merge_groups=None):
                "labelled_tracks": model["reviewed_tracks"],
                "runs": list(model["runs"]),
                "fingerprint": fingerprint,
-               "prediction_method": "LSTM probability with LASSO linear-score fallback"}
+               "ensemble": ensemble,
+               "evaluation_eligible": evaluation_eligible(payload["state"], run_name) and bool(ensemble),
+               "prediction_method": ("Weighted LASSO + LSTM" if ensemble else
+                                     "LSTM probability with LASSO linear-score fallback")}
     return summary, predictions
 
 
-def refresh_after_review(runs_dir):
+def evaluation_eligible(state, run_name):
+    """A holdout run must be outside the training cohort and its pre-arm exclusions."""
+    return (state.get("frozen") and state.get("membership_closed") and run_name not in state["runs"]
+            and run_name not in state.get("existing_runs", []))
+
+
+def refresh_after_review(runs_dir, run_name, prediction=None):
     """Application hook: a workbook/model error must not discard a saved review."""
     try:
         if not is_armed(runs_dir):
             return ""
+        saved_state = TrainingStore(runs_dir).state()
+        if saved_state.get("frozen") and not evaluation_eligible(saved_state, run_name):
+            return " Training snapshot is frozen."
+        if run_name not in saved_state["runs"] and (saved_state.get("membership_closed")
+                                                   or run_name in saved_state.get("existing_runs", [])):
+            from .evaluation import evaluation_note
+            return evaluation_note(runs_dir, run_name, prediction)
         state = refresh(runs_dir, import_excel=False)
         note = f" Training cohort: {len(state['runs'])}/{state['target']} videos, {state['status']}."
         sync = state.get("excel_sync") or {}
@@ -636,7 +822,8 @@ def refresh_after_review(runs_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["arm", "refresh", "status", "import-review", "export", "backup"])
+    parser.add_argument("command", choices=["arm", "refresh", "fit-ensemble", "status", "import-review", "export",
+                                            "export-evaluation", "backup"])
     parser.add_argument("--runs-dir", type=Path, default=Path(os.environ.get("DDC_RUNS_DIR", "runs")))
     parser.add_argument("--workbook", type=Path)
     parser.add_argument("--no-train", action="store_true")
@@ -651,6 +838,9 @@ def main():
         result = {"state": store.state(), "excel_sync": store.sync_status(), "database": str(store.path)}
     elif args.command == "export":
         result = {"workbook": str(export_database(args.runs_dir))}
+    elif args.command == "export-evaluation":
+        from .evaluation import export_evaluation
+        result = {"workbook": str(export_evaluation(args.runs_dir))}
     elif args.command == "backup":
         if not args.output:
             parser.error("backup requires --output")
@@ -660,7 +850,7 @@ def main():
             with _lock(args.runs_dir):
                 import_reviews(args.runs_dir, args.workbook)
         result = refresh(args.runs_dir, train=not args.no_train, epochs=args.epochs,
-                         import_excel=args.command != "import-review")
+                         import_excel=args.command == "refresh", fit_frozen_ensemble=args.command == "fit-ensemble")
     print(json.dumps(result, indent=2))
 
 

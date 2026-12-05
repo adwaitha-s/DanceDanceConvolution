@@ -49,7 +49,7 @@ def _lasso(x, y, alpha):
     return coef, float(y.mean())
 
 
-def _folds(groups):
+def video_folds(groups):
     """Balance whole videos among up to five folds; never split one video's tracks."""
     names, counts = np.unique(groups, return_counts=True)
     fold_groups = [[] for _ in range(min(5, len(names)))]
@@ -77,7 +77,7 @@ def fit_lasso(records):
         raise ValueError("Fewer than five measurable pose features")
     x = x[:, usable]
 
-    folds = list(_folds(groups))
+    folds = list(video_folds(groups))
     candidates = []
     for alpha in np.geomspace(.3, .00001, 24):
         losses = []
@@ -122,3 +122,31 @@ def score(row, model):
     result = float(z @ model["coefficient"] + model["intercept"])
     return {"score": result, "predicted_label": "dancer" if result >= .5 else "non_dancer",
             "contributions": (z * model["coefficient"]).tolist()}
+
+
+def fit_calibration(records, model):
+    """Fit a monotone logistic mapping from the linear score to dancer probability."""
+    from scipy.optimize import minimize
+    from scipy.special import expit
+
+    x = np.asarray([score(row, model)["score"] - .5 for row in records])
+    y = np.asarray([row["label"] for row in records])
+
+    def loss(parameters):
+        intercept, slope = parameters
+        logits = intercept + slope * x
+        residual = expit(logits) - y
+        penalty = .001
+        return (float(np.mean(np.logaddexp(0, logits) - y * logits) + penalty * slope**2),
+                [residual.mean(), (residual * x).mean() + 2 * penalty * slope])
+
+    result = minimize(loss, [0., 1.], jac=True, bounds=[(None, None), (0., None)])
+    if not result.success:
+        raise ValueError(f"LASSO probability calibration failed: {result.message}")
+    return dict(zip(("intercept", "slope"), result.x.tolist()))
+
+
+def dancer_probability(linear_score, calibration):
+    from scipy.special import expit
+
+    return float(expit(calibration["intercept"] + calibration["slope"] * (linear_score - .5)))

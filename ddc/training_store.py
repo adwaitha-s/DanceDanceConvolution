@@ -223,6 +223,12 @@ class TrainingStore:
                              (fingerprint,)).fetchone()
             return (json.loads(row[0]) if row[0] else None, row[1]) if row else (None, None)
 
+    def latest_snapshot(self):
+        with self.connect() as db:
+            row = db.execute("SELECT payload_json FROM snapshots WHERE id=?",
+                             (self._get(db, "latest_snapshot"),)).fetchone()
+            return json.loads(row[0]) if row else {}
+
     def save_snapshot(self, payload, fingerprint, checkpoint=None, update_state=True):
         """Commit state, model, weights, values and predictions together or not at all."""
         stable = json.loads(encode(payload))

@@ -368,7 +368,7 @@ def collect_feature_inventory(tracking_jsonl: str | Path, merge_groups=None) -> 
         raise ValueError("tracking.jsonl is empty")
     ids, n_tracks = stable_track_ids(det, merge_groups)
     if not n_tracks:
-        raise ValueError("no persistent people found")
+        return []
     dense = to_dense(det.kps, ids, n_tracks)
     fs = 1 / float(np.median(np.diff(det.t))) if len(det.t) > 1 else 30.0
     frame_height = []
