@@ -25,7 +25,7 @@ from .feature_inventory import collect_feature_inventory
 from .feature_registry import load_merges, review_is_current
 from .lasso_training import fit_lasso, score, fit_calibration, dancer_probability
 from .skeleton_lstm import (middle_sequences, track_sequences, train_lstm, predict_lstm,
-                            select_sequences, TRACK_INPUT_VERSION)
+                            select_sequences, OVERLAPPING_TRACK_INPUT_VERSION, TRACK_INPUT_VERSION)
 from .training_features import FEATURES, FEATURE_IDS, PREDICTOR_IDS
 from .training_store import DATABASE, LEGACY_DATABASE, TrainingStore, is_armed
 
@@ -492,8 +492,9 @@ def refresh(runs_dir, train=True, epochs=60, import_excel=True, export=True, rev
         previous = store.latest_snapshot()
         frozen_runs = {}
         if state["frozen"] and train and fit_frozen_ensemble:
-            if (((previous.get("model") or {}).get("ensemble") or {}).get("version")
-                    != ENSEMBLE_VERSION):
+            ensemble_version = ((previous.get("model") or {}).get("ensemble") or {}).get("version")
+            input_version = (previous.get("lstm") or {}).get("input_version")
+            if ensemble_version != ENSEMBLE_VERSION or input_version != TRACK_INPUT_VERSION:
                 frozen_runs = {run["run"]: run for run in previous.get("runs", [])}
                 if len(frozen_runs) != COHORT_TARGET or set(frozen_runs) != set(state["runs"]):
                     raise ValueError("The frozen snapshot must contain exactly the fifteen cohort videos")
@@ -603,7 +604,11 @@ def refresh(runs_dir, train=True, epochs=60, import_excel=True, export=True, rev
                     and contributing == {r["run"] for r in runs})
         ensemble_failed = False
         try:
-            ensemble = _rolling_ensemble(runs, records, candidates, epochs, root, store, previous, train)
+            # The rolling cache checks the input version, epoch count, track
+            # signatures and preceding labels before reusing archived scores.
+            rolling_cache = (store.latest_snapshot(input_version=TRACK_INPUT_VERSION) or previous
+                             if frozen_runs else previous)
+            ensemble = _rolling_ensemble(runs, records, candidates, epochs, root, store, rolling_cache, train)
             if model:
                 model["ensemble"] = {**ensemble, "lasso_calibration": fit_calibration(records, model)}
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
@@ -626,7 +631,7 @@ def refresh(runs_dir, train=True, epochs=60, import_excel=True, export=True, rev
             problems.append("The fixed fifteen-run cohort needs usable reviewed LSTM sequences from: "
                             + ", ".join(absent))
         training_failed = False
-        if ready and train and not ensemble_failed and (not checkpoint or not report
+        if ready and train and not ensemble_failed and (frozen_runs or not checkpoint or not report
                                                         or report.get("fingerprint") != fingerprint):
             if not frozen_runs:
                 state.update(status="training", lstm_current=False)
@@ -721,8 +726,11 @@ def predict_run(runs_dir, run_name, merge_groups=None):
         _, checkpoint = store.model(fingerprint)
         if checkpoint:
             try:
-                sequence_builder = track_sequences if report.get("input_version") == TRACK_INPUT_VERSION else middle_sequences
-                sequences, _ = sequence_builder(run, merges)
+                input_version = report.get("input_version")
+                if input_version in (TRACK_INPUT_VERSION, OVERLAPPING_TRACK_INPUT_VERSION):
+                    sequences, _ = track_sequences(run, merges, input_version=input_version)
+                else:
+                    sequences, _ = middle_sequences(run, merges)
                 candidates = [{**sequence, "run": run_name, "track_id": tid}
                               for tid, sequence in sequences.items()]
                 selected = select_sequences(candidates, model["feature_ids"])

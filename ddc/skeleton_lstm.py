@@ -17,14 +17,44 @@ SECONDS = 5
 MAX_GAP_S = .25
 WINDOW_SECONDS = 3
 HOP_SECONDS = .25
+TRACK_OVERLAP_SECONDS = .25
+TRACK_HOP_SECONDS = WINDOW_SECONDS - TRACK_OVERLAP_SECONDS
 STEPS = 9
 INPUT_SIZE = 5
 INPUT_VERSION = "lasso-feature-windows-v1"
 TRACK_INPUT_VERSION = "lasso-track-segments-v1"
+OVERLAPPING_TRACK_INPUT_VERSION = "lasso-track-overlap-v1"
+WINDOW_HOPS = {
+    INPUT_VERSION: HOP_SECONDS,
+    TRACK_INPUT_VERSION: WINDOW_SECONDS,
+    OVERLAPPING_TRACK_INPUT_VERSION: TRACK_HOP_SECONDS,
+}
 
 
-def track_sequences(run_dir, merges=None):
-    """Measure successive windows wherever each person has a usable pose."""
+def _track_window_slices(times, input_version):
+    elapsed = times - times[0]
+    if input_version == TRACK_INPUT_VERSION:
+        bins = (elapsed / WINDOW_SECONDS).astype(int)
+        edges = np.r_[0, np.flatnonzero(np.diff(bins)) + 1, len(times)]
+        return zip(edges[:-1], edges[1:])
+    # Stop once the last usable frame has been covered. The final window can
+    # be partial, as can the only window of a short, uninterrupted pose segment.
+    hops = max(0, int(np.ceil((elapsed[-1] - WINDOW_SECONDS + 1e-6) / TRACK_HOP_SECONDS)))
+    starts = np.arange(hops + 1) * TRACK_HOP_SECONDS
+    return zip(np.searchsorted(elapsed, starts - 1e-6),
+               np.searchsorted(elapsed, starts + WINDOW_SECONDS - 1e-6))
+
+
+def _window_metadata(input_version):
+    hop = WINDOW_HOPS[input_version]
+    return {"window_seconds": WINDOW_SECONDS, "hop_seconds": hop,
+            "overlap_seconds": WINDOW_SECONDS - hop}
+
+
+def track_sequences(run_dir, merges=None, *, input_version=TRACK_INPUT_VERSION):
+    """Measure windows across all usable portions of each track in the video."""
+    if input_version not in (TRACK_INPUT_VERSION, OVERLAPPING_TRACK_INPUT_VERSION):
+        raise ValueError(f"Unsupported full-track feature window format: {input_version}")
     det = load_jsonl(Path(run_dir) / "tracking.jsonl")
     if len(det.t) < 2 or not np.all(np.diff(det.t) > 0):
         raise ValueError("Tracking needs strictly increasing video timestamps")
@@ -42,18 +72,17 @@ def track_sequences(run_dir, merges=None):
         for segment in np.split(observed, splits):
             if len(segment) < 4:
                 continue
-            windows = ((det.t[segment] - det.t[segment[0]]) / WINDOW_SECONDS).astype(int)
-            for window in np.split(segment, np.flatnonzero(np.diff(windows)) + 1):
-                if len(window) < 4:
+            for lo, hi in _track_window_slices(det.t[segment], input_version):
+                if hi - lo < 4:
                     continue
-                span = slice(window[0], window[-1] + 1)
+                span = slice(segment[lo], segment[hi - 1] + 1)
                 measured = pose_feature_values(poses[span], det.t[span], scales[span])
                 values.append([measured.get(fid) for fid in PREDICTOR_IDS])
         if values:
             tracks[tid] = {"sequence": np.asarray(values, np.float32),
-                           "feature_ids": list(PREDICTOR_IDS), "input_version": TRACK_INPUT_VERSION}
+                           "feature_ids": list(PREDICTOR_IDS), "input_version": input_version}
     return tracks, {"start_s": float(det.t[0]), "end_s": float(det.t[-1]),
-                    "input_version": TRACK_INPUT_VERSION, "window_seconds": WINDOW_SECONDS,
+                    "input_version": input_version, **_window_metadata(input_version),
                     "feature_ids": list(PREDICTOR_IDS)}
 
 
@@ -123,7 +152,8 @@ def select_sequences(samples, selected_features):
     for sample in samples:
         ids = sample["feature_ids"]
         sequence = np.asarray(sample["sequence"])
-        steps = len(sequence) if sample.get("input_version") == TRACK_INPUT_VERSION else STEPS
+        version = sample.get("input_version", INPUT_VERSION)
+        steps = STEPS if version == INPUT_VERSION else len(sequence)
         if not steps or sequence.shape != (steps, len(ids)) or not set(selected_features) <= set(ids):
             raise ValueError("Feature sequence does not contain the selected LASSO columns")
         x = sequence[:, [ids.index(fid) for fid in selected_features]]
@@ -142,7 +172,7 @@ def _raw_inputs(samples, selected_features):
         raise ValueError("LSTM input feature order must match the LASSO selection")
     version = samples[0].get("input_version", INPUT_VERSION)
     sequences = [np.asarray(s["sequence"], dtype=np.float32) for s in samples]
-    if (version not in (INPUT_VERSION, TRACK_INPUT_VERSION)
+    if (version not in WINDOW_HOPS
             or any(s.get("input_version", INPUT_VERSION) != version for s in samples)
             or any(x.ndim != 2 or x.shape[1] != INPUT_SIZE or not len(x) or np.isinf(x).any()
                    or (version == INPUT_VERSION and len(x) != STEPS) for x in sequences)):
@@ -229,7 +259,7 @@ def train_lstm(samples, output_dir, selected_features, fingerprint, epochs=60):
     try:
         torch.save({"state_dict": model.state_dict(), "input_size": INPUT_SIZE, "hidden_size": 32,
                     "steps": STEPS if version == INPUT_VERSION else None, "input_version": version,
-                    "window_seconds": WINDOW_SECONDS, "hop_seconds": HOP_SECONDS,
+                    **_window_metadata(version),
                     "preprocessing": preprocessing,
                     "selected_lasso_features": selected_features, "fingerprint": fingerprint}, temporary)
         os.replace(temporary, output_dir / "feature_lstm.pt")
@@ -241,12 +271,14 @@ def train_lstm(samples, output_dir, selected_features, fingerprint, epochs=60):
               "final_training_loss": losses[-1], "fingerprint": fingerprint,
               "evaluation": "Rolling fit uses all currently reviewed usable sequences. No independent test accuracy estimated.",
               "labels": {"dancer": 1, "non_dancer": 0},
-              "input": ("Five LASSO-selected feature statistics across each track's usable pose windows"
-                        if version == TRACK_INPUT_VERSION else
-                        "Five LASSO-selected feature statistics in nine windows within the middle 5 seconds"),
+              "input": {
+                  INPUT_VERSION: "Five LASSO-selected features in nine windows within the middle 5 seconds",
+                  TRACK_INPUT_VERSION: "Five LASSO-selected features in non-overlapping windows across the full video",
+                  OVERLAPPING_TRACK_INPUT_VERSION: "Five LASSO-selected features in overlapping windows across the full video",
+              }[version],
               "input_size": INPUT_SIZE, "steps": STEPS if version == INPUT_VERSION else None,
               "input_version": version,
-              "window_seconds": WINDOW_SECONDS, "hop_seconds": HOP_SECONDS,
+              **_window_metadata(version),
               "preprocessing": preprocessing,
               "selected_lasso_features": selected_features}
     (output_dir / "feature_lstm_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

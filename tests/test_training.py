@@ -43,7 +43,7 @@ def test_middle_crop_contains_temporal_measurements_of_exact_selected_features(t
     assert crop["window_seconds"] == 3 and crop["hop_seconds"] == .25
 
 
-def test_short_clip_is_flagged_not_padded(tmp_path):
+def test_full_video_training_uses_short_clips_without_padding(tmp_path):
     folder = run(tmp_path, "short", frames=60)
     with pytest.raises(ValueError, match="at least 5s"):
         middle_sequences(folder)
@@ -52,8 +52,44 @@ def test_short_clip_is_flagged_not_padded(tmp_path):
     register_run(tmp_path, folder.name)
     state = refresh(tmp_path, train=False, export=False)
     assert not state["lstm_current"]
-    assert any("at least 5s" in p for p in state["problems"])
-    assert (folder / "tracking.jsonl").exists()
+    assert not any("at least 5s" in p for p in state["problems"])
+    with np.load(folder / "training" / "track_features.npz") as saved:
+        assert len(saved["lengths"]) > 0
+        assert (saved["lengths"] == 1).all()
+
+
+def test_full_video_windows_overlap_by_a_quarter_second_without_crossing_pose_gaps(monkeypatch):
+    from types import SimpleNamespace
+    import ddc.skeleton_lstm as lstm
+
+    times = np.arange(640) / 40
+    poses = np.ones((len(times), 1, 17, 3))
+    poses[(times >= 8) & (times < 9)] = np.nan
+    windows = []
+
+    def measure_window(_poses, window_times, _scales):
+        windows.append(window_times)
+        return {PREDICTOR_IDS[0]: window_times[0]}
+
+    monkeypatch.setattr(lstm, "load_jsonl", lambda _path: SimpleNamespace(t=times, kps=list(poses)))
+    monkeypatch.setattr(lstm, "stable_track_ids", lambda *_: ([np.array([0])] * len(times), 1))
+    monkeypatch.setattr(lstm, "_torso_scale", lambda _pose: 1.)
+    monkeypatch.setattr(lstm, "pose_feature_values", measure_window)
+
+    tracks, crop = lstm.track_sequences("clip", input_version=lstm.OVERLAPPING_TRACK_INPUT_VERSION)
+    assert crop["input_version"] == tracks[0]["input_version"] == lstm.OVERLAPPING_TRACK_INPUT_VERSION
+    assert (crop["window_seconds"], crop["overlap_seconds"], crop["hop_seconds"]) == (3, .25, 2.75)
+    assert len(windows[0]) == len(windows[1]) == 120
+    assert len(np.intersect1d(windows[0], windows[1])) == 10
+    assert [window[0] for window in windows] == [0, 2.75, 5.5, 9, 11.75, 14.5]
+    assert windows[2][-1] == times[319]
+    assert windows[-1][-1] == times[-1]
+
+    windows.clear()
+    tracks, active_crop = lstm.track_sequences("clip")
+    assert active_crop["input_version"] == tracks[0]["input_version"] == lstm.TRACK_INPUT_VERSION
+    assert (active_crop["window_seconds"], active_crop["hop_seconds"], active_crop["overlap_seconds"]) == (3, 3, 0)
+    assert [window[0] for window in windows] == [0, 3, 6, 9, 12, 15]
 
 
 def records():
@@ -192,7 +228,7 @@ def test_lstm_preprocessing_is_fitted_on_reviewed_samples_and_reused_at_predicti
     assert torch.load(path, weights_only=True)["preprocessing"] == before
     with pytest.raises(ValueError, match="feature order"):
         predict_lstm([{**samples[0], "feature_ids": chosen[::-1]}], path.read_bytes(), "five-features")
-    with pytest.raises(ValueError, match="nine timesteps"):
+    with pytest.raises(ValueError, match="exactly five feature measurements"):
         train_lstm([{**s, "sequence": np.zeros((100, 51))} for s in samples],
                    tmp_path, chosen, "legacy", epochs=1)
 

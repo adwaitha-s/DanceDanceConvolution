@@ -116,8 +116,9 @@ python -m ddc.training export-evaluation
 python -m ddc.training backup --output backups/lasso-lstm-training.sqlite3
 ```
 
-`python -m ddc.training fit-ensemble` migrates an earlier frozen cohort by
-replaying its saved reviews in order and publishing the rolling blend.
+`python -m ddc.training fit-ensemble` upgrades an earlier frozen model by
+replaying the same 15 saved reviews in order and publishing the refitted
+LSTM and rolling blend.
 
 `arm` excludes runs that already existed before the cohort was armed.
 Reopening a run never consumes another slot. The CLI also supports
@@ -154,8 +155,10 @@ calibration maps the LASSO linear score to dancer probability using earlier
 reviewed labels.
 
 The LSTM receives exactly those five selected feature measurements in the
-same order, measured across each track's usable pose windows. Missing value
-medians and standardization come from reviewed training windows and are
+same order. It uses non-overlapping three-second windows across each track's
+usable poses throughout the video. Windows stop at tracking gaps, and short
+segments can use partial windows. Missing value medians and standardization
+come from reviewed training windows and are
 reused at prediction. The LSTM outputs a dancer probability. If a track has
 insufficient pose coverage for the LSTM, the predictor uses the calibrated
 LASSO probability. LASSO scores and coefficients do not enter the LSTM tensor.
