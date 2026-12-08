@@ -1,5 +1,6 @@
 ultralytics>=8.3
 opencv-python>=4.10
+imageio-ffmpeg>=0.6
 torch>=2.2
 # Pinned: mediapipe>=1.0 hits a fatal "Check failed: service_ Service is
 # unavailable" (Metal/GPU service init) crash on Apple Silicon when running
