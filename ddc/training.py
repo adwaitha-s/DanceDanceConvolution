@@ -21,9 +21,9 @@ from pathlib import Path
 import numpy as np
 
 from .dancer_features import load_labels
-from .feature_inventory import collect_feature_inventory
+from .feature_inventory import collect_feature_inventory, lasso_inventory_rows
 from .feature_registry import load_merges, review_is_current
-from .lasso_training import fit_lasso, score, fit_calibration, dancer_probability
+from .lasso_training import fit_lasso, score, fit_calibration, dancer_probability, recover_ranking_weights
 from .skeleton_lstm import (middle_sequences, track_sequences, train_lstm, predict_lstm,
                             select_sequences, OVERLAPPING_TRACK_INPUT_VERSION, TRACK_INPUT_VERSION)
 from .training_features import FEATURES, FEATURE_IDS, PREDICTOR_IDS
@@ -439,8 +439,16 @@ def import_reviews(runs_dir, workbook=None):
 def export_workbook(root, payload):
     """Use the bundled artifact tool when present, or configured Node/package runtime."""
     root = Path(root)
+    labels = {"non_dancer": 0, "dancer": 1}
+    records = [
+        {"run": run["run"], "values": track["values"], "label": labels[track["manual_label"]]}
+        for run in payload["runs"] for track in run["tracks"] if track.get("manual_label") in labels
+    ]
+    model = payload.get("model")
+    ranking_weights = recover_ranking_weights(records, model)
+    inventory = lasso_inventory_rows(PREDICTOR_IDS, ranking_weights, model)
     transfer = root / "training_workbook_payload.json"
-    _write(transfer, payload)
+    _write(transfer, {**payload, "feature_inventory": inventory})
     try:
         bundled = Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/node"
         node = os.environ.get("DDC_NODE") or (str(bundled / "bin/node.exe")
@@ -470,7 +478,7 @@ def _export_database(root, store):
 
 
 def export_database(runs_dir):
-    """Regenerate Excel from the saved DB snapshot without fitting either model."""
+    """Regenerate Excel from the saved DB snapshot without replacing either model."""
     root = Path(runs_dir)
     with _lock(root):
         store = TrainingStore(root)

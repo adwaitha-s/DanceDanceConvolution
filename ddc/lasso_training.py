@@ -14,6 +14,10 @@ def matrix(records):
                         else np.nan for fid in PREDICTOR_IDS] for r in records], float)
 
 
+def _usable_columns(x):
+    return np.flatnonzero(np.sum(np.isfinite(x), axis=0) >= 2)
+
+
 def _prepare(x):
     """Fit median imputation and standardization on this training fold only."""
     medians = np.array([np.median(column[np.isfinite(column)])
@@ -72,7 +76,7 @@ def fit_lasso(records):
     if len(set(groups)) < 2:
         raise ValueError("LASSO needs reviewed tracks from at least two videos")
     x = matrix(records)
-    usable = np.flatnonzero(np.sum(np.isfinite(x), axis=0) >= 2)
+    usable = _usable_columns(x)
     if len(usable) < 5:
         raise ValueError("Fewer than five measurable pose features")
     x = x[:, usable]
@@ -112,6 +116,27 @@ def fit_lasso(records):
         "cv_note": "Alpha-selection CV error, not an independent test score",
         "runs": sorted(set(groups.tolist())), "reviewed_tracks": len(records),
     }
+
+
+def recover_ranking_weights(records, model):
+    """Recover the original full fit at the saved alpha and verify its selection."""
+    if (not model or not records or len(records) != model.get("reviewed_tracks")
+            or sorted({record["run"] for record in records}) != model.get("runs")
+            or model.get("alpha") is None):
+        return None
+    x = matrix(records)
+    usable = _usable_columns(x)
+    if len(usable) < 5:
+        return None
+    y = np.asarray([record["label"] for record in records], int)
+    standardized, _, _, _ = _prepare(x[:, usable])
+    coefficients, _ = _lasso(standardized, y, model["alpha"])
+    ids = [PREDICTOR_IDS[index] for index in usable]
+    order = np.argsort(-np.abs(coefficients), kind="stable")[:5]
+    if ([ids[index] for index in order] != model["feature_ids"]
+            or not np.allclose(coefficients[order], model["ranking_coefficients"], rtol=1e-7, atol=1e-9)):
+        return None
+    return dict(zip(ids, coefficients.tolist()))
 
 
 def score(row, model):

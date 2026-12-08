@@ -139,6 +139,34 @@ FEATURE_SPECS = _specs()
 SPEC_BY_ID = {spec.id: spec for spec in FEATURE_SPECS}
 
 
+def lasso_inventory_rows(predictor_ids, ranking_weights, model):
+    """Describe every inventory entry, including those outside the LASSO fit."""
+    eligible = set(predictor_ids)
+    selected = dict(zip(model["feature_ids"], model["coefficient"])) if model else {}
+    saved_weights = dict(zip(model["feature_ids"], model["ranking_coefficients"])) if model else {}
+    weights = saved_weights if ranking_weights is None else ranking_weights
+    rows = []
+    for spec in FEATURE_SPECS:
+        if spec.id in selected:
+            status = "Selected"
+        elif spec.id in weights:
+            status = "Shrunk to zero" if weights[spec.id] == 0 else "Ranked"
+        elif spec.id not in eligible:
+            status = "Outside LASSO candidate set"
+        elif not model:
+            status = "Awaiting LASSO fit"
+        elif ranking_weights is None:
+            status = "Ranking coefficient unavailable"
+        else:
+            status = "Insufficient measurements"
+        rows.append({
+            "id": spec.id, "name": spec.name, "category": spec.category,
+            "ranking_coefficient": weights.get(spec.id),
+            "model_coefficient": selected.get(spec.id), "status": status,
+        })
+    return rows
+
+
 def _clean(signal: np.ndarray) -> np.ndarray:
     x = np.asarray(signal, float).reshape(-1)
     good = np.isfinite(x)

@@ -93,6 +93,25 @@ write(overview, 26, runRows);
 widths(overview, [['A',24],['B',44],['C',23],['D',25],['E',18],['F',18],['G',30],['H',18]]);
 overview.freezePanes.freezeRows(1);
 
+const inventory = base('Pose feature inventory', 6);
+title(inventory, 'Pose feature inventory', 6);
+inventory.getRange('A3:F4').merge();
+write(inventory, 3, [['Ranking coefficients come from the full LASSO candidate fit. Five-input coefficients come from the refit used for prediction. See Status for features outside the fit or with unavailable coefficients.']]);
+inventory.getRange('A3:F4').format.wrapText = true;
+inventory.getRange('A3:F4').format.fill = pale;
+const inventoryRows = payload.feature_inventory.map(feature => [
+  feature.name, feature.category, feature.id, feature.ranking_coefficient,
+  feature.model_coefficient, feature.status,
+]);
+table(inventory, 6, ['Feature', 'Domain type', 'Feature id', 'LASSO ranking coefficient',
+  'Five-input coefficient', 'Status'], inventoryRows, 'PoseFeatureInventory');
+inventory.tables.getItem('PoseFeatureInventory').showFilterButton = true;
+inventory.getRange(`D7:E${6 + inventoryRows.length}`).setNumberFormat('0.000000');
+widths(inventory, [['A',45],['B',37],['C',45],['D',23],['E',23],['F',33]]);
+inventory.getRange(`A7:F${6 + inventoryRows.length}`).format.wrapText = true;
+inventory.getRange(`A7:F${6 + inventoryRows.length}`).format.rowHeight = 34;
+inventory.freezePanes.freezeRows(6);
+
 const lstm = base('LSTM predictions', 8);
 title(lstm, 'LSTM dancer predictions');
 lstm.getRange('A3:H4').merge();
@@ -225,11 +244,11 @@ await fs.rm(`${temporaryWorkbook}.inspect.ndjson`, {force: true});
 if (process.env.DDC_RENDER_WORKBOOK === '1') {
   const previews = path.join(root, 'workbook_previews'); await fs.mkdir(previews,{recursive:true});
   const requested = process.env.DDC_RENDER_SHEETS?.split(',');
-  for (const name of ['LASSO features','LSTM predictions','Blend history','Weight history','Predictor statistics',...Array.from({length:state.target},(_,i)=>`Run ${String(i+1).padStart(2,'0')}`)]) {
+  for (const name of ['LASSO features','Pose feature inventory','LSTM predictions','Blend history','Weight history','Predictor statistics',...Array.from({length:state.target},(_,i)=>`Run ${String(i+1).padStart(2,'0')}`)]) {
     if (requested && !requested.includes(name)) continue;
     const runIndex = name.startsWith('Run ') ? Number(name.slice(4))-1 : -1;
     const endRow = runIndex >= 0 ? Math.max(7,6+(runs[runIndex]?.tracks.length || 0)) : 55;
-    const range = name === 'LASSO features' ? `A1:H${Math.max(43, 27+state.target)}` : name === 'LSTM predictions' ? 'A1:H15' : name === 'Blend history' ? `A1:H${trackHeader + 5}` : name === 'Weight history' ? 'A1:L16' : name === 'Predictor statistics' ? 'A1:L12' : `A1:M${endRow}`;
+    const range = name === 'LASSO features' ? `A1:H${Math.max(43, 27+state.target)}` : name === 'Pose feature inventory' ? 'A1:F16' : name === 'LSTM predictions' ? 'A1:H15' : name === 'Blend history' ? `A1:H${trackHeader + 5}` : name === 'Weight history' ? 'A1:L16' : name === 'Predictor statistics' ? 'A1:L12' : `A1:M${endRow}`;
     const preview = await wb.render({sheetName:name,range,scale:1,format:'png'});
     await fs.writeFile(path.join(previews,`${name}.png`),new Uint8Array(await preview.arrayBuffer()));
   }
