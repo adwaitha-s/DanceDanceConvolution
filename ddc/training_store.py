@@ -223,6 +223,19 @@ class TrainingStore:
                              (fingerprint,)).fetchone()
             return (json.loads(row[0]) if row[0] else None, row[1]) if row else (None, None)
 
+    def latest_snapshot(self, *, input_version=None):
+        with self.connect() as db:
+            if input_version is None:
+                row = db.execute("SELECT payload_json FROM snapshots WHERE id=?",
+                                 (self._get(db, "latest_snapshot"),)).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT s.payload_json FROM snapshots s JOIN model_versions m "
+                    "ON m.fingerprint=s.fingerprint WHERE m.checkpoint IS NOT NULL "
+                    "AND json_extract(s.payload_json, '$.lstm.input_version')=? "
+                    "ORDER BY s.id DESC LIMIT 1", (input_version,)).fetchone()
+            return json.loads(row[0]) if row else {}
+
     def save_snapshot(self, payload, fingerprint, checkpoint=None, update_state=True):
         """Commit state, model, weights, values and predictions together or not at all."""
         stable = json.loads(encode(payload))

@@ -17,9 +17,73 @@ SECONDS = 5
 MAX_GAP_S = .25
 WINDOW_SECONDS = 3
 HOP_SECONDS = .25
+TRACK_OVERLAP_SECONDS = .25
+TRACK_HOP_SECONDS = WINDOW_SECONDS - TRACK_OVERLAP_SECONDS
 STEPS = 9
 INPUT_SIZE = 5
 INPUT_VERSION = "lasso-feature-windows-v1"
+TRACK_INPUT_VERSION = "lasso-track-segments-v1"
+OVERLAPPING_TRACK_INPUT_VERSION = "lasso-track-overlap-v1"
+WINDOW_HOPS = {
+    INPUT_VERSION: HOP_SECONDS,
+    TRACK_INPUT_VERSION: WINDOW_SECONDS,
+    OVERLAPPING_TRACK_INPUT_VERSION: TRACK_HOP_SECONDS,
+}
+
+
+def _track_window_slices(times, input_version):
+    elapsed = times - times[0]
+    if input_version == TRACK_INPUT_VERSION:
+        bins = (elapsed / WINDOW_SECONDS).astype(int)
+        edges = np.r_[0, np.flatnonzero(np.diff(bins)) + 1, len(times)]
+        return zip(edges[:-1], edges[1:])
+    # Stop once the last usable frame has been covered. The final window can
+    # be partial, as can the only window of a short, uninterrupted pose segment.
+    hops = max(0, int(np.ceil((elapsed[-1] - WINDOW_SECONDS + 1e-6) / TRACK_HOP_SECONDS)))
+    starts = np.arange(hops + 1) * TRACK_HOP_SECONDS
+    return zip(np.searchsorted(elapsed, starts - 1e-6),
+               np.searchsorted(elapsed, starts + WINDOW_SECONDS - 1e-6))
+
+
+def _window_metadata(input_version):
+    hop = WINDOW_HOPS[input_version]
+    return {"window_seconds": WINDOW_SECONDS, "hop_seconds": hop,
+            "overlap_seconds": WINDOW_SECONDS - hop}
+
+
+def track_sequences(run_dir, merges=None, *, input_version=TRACK_INPUT_VERSION):
+    """Measure windows across all usable portions of each track in the video."""
+    if input_version not in (TRACK_INPUT_VERSION, OVERLAPPING_TRACK_INPUT_VERSION):
+        raise ValueError(f"Unsupported full-track feature window format: {input_version}")
+    det = load_jsonl(Path(run_dir) / "tracking.jsonl")
+    if len(det.t) < 2 or not np.all(np.diff(det.t) > 0):
+        raise ValueError("Tracking needs strictly increasing video timestamps")
+    ids, count = stable_track_ids(det, merges)
+    dense = to_dense(det.kps, ids, count)
+    tracks = {}
+    for tid in range(count):
+        poses = dense[:, tid]
+        present = np.flatnonzero((poses[:, :, 2] >= CONF_THR).any(axis=1))
+        scales = np.full(len(poses), np.nan)
+        scales[present] = [_torso_scale(poses[i]) for i in present]
+        observed = np.flatnonzero(np.isfinite(scales) & (scales > 0))
+        splits = np.flatnonzero(np.diff(det.t[observed]) > MAX_GAP_S + 1e-6) + 1
+        values = []
+        for segment in np.split(observed, splits):
+            if len(segment) < 4:
+                continue
+            for lo, hi in _track_window_slices(det.t[segment], input_version):
+                if hi - lo < 4:
+                    continue
+                span = slice(segment[lo], segment[hi - 1] + 1)
+                measured = pose_feature_values(poses[span], det.t[span], scales[span])
+                values.append([measured.get(fid) for fid in PREDICTOR_IDS])
+        if values:
+            tracks[tid] = {"sequence": np.asarray(values, np.float32),
+                           "feature_ids": list(PREDICTOR_IDS), "input_version": input_version}
+    return tracks, {"start_s": float(det.t[0]), "end_s": float(det.t[-1]),
+                    "input_version": input_version, **_window_metadata(input_version),
+                    "feature_ids": list(PREDICTOR_IDS)}
 
 
 def middle_sequences(run_dir, merges=None, feature_ids=None):
@@ -88,7 +152,9 @@ def select_sequences(samples, selected_features):
     for sample in samples:
         ids = sample["feature_ids"]
         sequence = np.asarray(sample["sequence"])
-        if sequence.shape != (STEPS, len(ids)) or not set(selected_features) <= set(ids):
+        version = sample.get("input_version", INPUT_VERSION)
+        steps = STEPS if version == INPUT_VERSION else len(sequence)
+        if not steps or sequence.shape != (steps, len(ids)) or not set(selected_features) <= set(ids):
             raise ValueError("Feature sequence does not contain the selected LASSO columns")
         x = sequence[:, [ids.index(fid) for fid in selected_features]]
         if np.isinf(x).any():
@@ -104,10 +170,18 @@ def _raw_inputs(samples, selected_features):
         raise ValueError("LSTM requires exactly five distinct LASSO-selected eligible features")
     if not samples or any(s.get("feature_ids") != list(selected_features) for s in samples):
         raise ValueError("LSTM input feature order must match the LASSO selection")
-    x = np.stack([s["sequence"] for s in samples]).astype(np.float32)
-    if x.shape[1:] != (STEPS, INPUT_SIZE) or np.isinf(x).any():
-        raise ValueError("LSTM requires nine timesteps of exactly five feature measurements")
-    return x
+    version = samples[0].get("input_version", INPUT_VERSION)
+    sequences = [np.asarray(s["sequence"], dtype=np.float32) for s in samples]
+    if (version not in WINDOW_HOPS
+            or any(s.get("input_version", INPUT_VERSION) != version for s in samples)
+            or any(x.ndim != 2 or x.shape[1] != INPUT_SIZE or not len(x) or np.isinf(x).any()
+                   or (version == INPUT_VERSION and len(x) != STEPS) for x in sequences)):
+        raise ValueError("LSTM requires sequences of exactly five feature measurements")
+    lengths = np.array([len(x) for x in sequences])
+    raw = np.full((len(sequences), lengths.max(), INPUT_SIZE), np.nan, dtype=np.float32)
+    for i, x in enumerate(sequences):
+        raw[i, :len(x)] = x
+    return raw, lengths, version
 
 
 def _transform(x, preprocessing):
@@ -128,9 +202,10 @@ def make_model():
             self.lstm = torch.nn.LSTM(INPUT_SIZE, 32, batch_first=True)
             self.output = torch.nn.Linear(32, 1)
 
-        def forward(self, x):
-            _, (hidden, _) = self.lstm(x)
-            return self.output(hidden[-1]).squeeze(-1)
+        def forward(self, x, lengths=None):
+            outputs, _ = self.lstm(x)
+            last = outputs[:, -1] if lengths is None else outputs[torch.arange(len(x)), lengths - 1]
+            return self.output(last).squeeze(-1)
 
     return FeatureLSTM()
 
@@ -142,8 +217,8 @@ def train_lstm(samples, output_dir, selected_features, fingerprint, epochs=60):
         raise ValueError("epochs must be positive")
     torch.manual_seed(42)
     torch.set_num_threads(min(4, torch.get_num_threads()))
-    raw = _raw_inputs(samples, selected_features)
-    flat = raw.reshape(-1, INPUT_SIZE)
+    raw, lengths, version = _raw_inputs(samples, selected_features)
+    flat = raw[np.arange(raw.shape[1]) < lengths[:, None]]
     if not np.isfinite(flat).any(axis=0).all():
         raise ValueError("Every selected feature needs observed reviewed training measurements")
     medians = np.nanmedian(flat, axis=0)
@@ -152,6 +227,7 @@ def train_lstm(samples, output_dir, selected_features, fingerprint, epochs=60):
     preprocessing = {"medians": medians.tolist(), "mean": filled.mean(axis=0).tolist(),
                      "std": np.where(std > 1e-8, std, 1.).tolist()}
     x = torch.tensor(_transform(raw, preprocessing), dtype=torch.float32)
+    steps = torch.as_tensor(lengths)
     y = torch.tensor([s["label"] for s in samples], dtype=torch.float32)
     if set(y.tolist()) != {0., 1.}:
         raise ValueError("LSTM requires reviewed dancer and non-dancer examples")
@@ -166,7 +242,7 @@ def train_lstm(samples, output_dir, selected_features, fingerprint, epochs=60):
         total = 0.
         for batch in order.split(16):
             optimizer.zero_grad()
-            loss = loss_fn(model(x[batch]), y[batch])
+            loss = loss_fn(model(x[batch], steps[batch]), y[batch])
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
             optimizer.step()
@@ -175,15 +251,15 @@ def train_lstm(samples, output_dir, selected_features, fingerprint, epochs=60):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(output_dir / "supervised_feature_sequences.npz", x=x.numpy(), raw=raw, y=y.numpy(),
-                        feature_ids=np.asarray(selected_features), input_version=INPUT_VERSION,
+                        feature_ids=np.asarray(selected_features), input_version=version, lengths=lengths,
                         runs=np.asarray([s["run"] for s in samples]),
                         track_ids=np.asarray([s["track_id"] for s in samples]))
     fd, temporary = tempfile.mkstemp(dir=output_dir, suffix=".pt")
     os.close(fd)
     try:
         torch.save({"state_dict": model.state_dict(), "input_size": INPUT_SIZE, "hidden_size": 32,
-                    "steps": STEPS, "seconds": SECONDS, "input_version": INPUT_VERSION,
-                    "window_seconds": WINDOW_SECONDS, "hop_seconds": HOP_SECONDS,
+                    "steps": STEPS if version == INPUT_VERSION else None, "input_version": version,
+                    **_window_metadata(version),
                     "preprocessing": preprocessing,
                     "selected_lasso_features": selected_features, "fingerprint": fingerprint}, temporary)
         os.replace(temporary, output_dir / "feature_lstm.pt")
@@ -195,9 +271,14 @@ def train_lstm(samples, output_dir, selected_features, fingerprint, epochs=60):
               "final_training_loss": losses[-1], "fingerprint": fingerprint,
               "evaluation": "Rolling fit uses all currently reviewed usable sequences. No independent test accuracy estimated.",
               "labels": {"dancer": 1, "non_dancer": 0},
-              "input": "Five LASSO-selected feature statistics in nine overlapping 3-second windows within the middle 5 seconds",
-              "input_size": INPUT_SIZE, "steps": STEPS, "input_version": INPUT_VERSION,
-              "window_seconds": WINDOW_SECONDS, "hop_seconds": HOP_SECONDS,
+              "input": {
+                  INPUT_VERSION: "Five LASSO-selected features in nine windows within the middle 5 seconds",
+                  TRACK_INPUT_VERSION: "Five LASSO-selected features in non-overlapping windows across the full video",
+                  OVERLAPPING_TRACK_INPUT_VERSION: "Five LASSO-selected features in overlapping windows across the full video",
+              }[version],
+              "input_size": INPUT_SIZE, "steps": STEPS if version == INPUT_VERSION else None,
+              "input_version": version,
+              **_window_metadata(version),
               "preprocessing": preprocessing,
               "selected_lasso_features": selected_features}
     (output_dir / "feature_lstm_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -210,7 +291,7 @@ def predict_lstm(samples, checkpoint_bytes, fingerprint):
     checkpoint = torch.load(io.BytesIO(checkpoint_bytes), map_location="cpu", weights_only=True)
     if checkpoint.get("fingerprint") != fingerprint:
         raise ValueError("LSTM checkpoint does not match the current training inputs")
-    if checkpoint.get("input_version") != INPUT_VERSION or checkpoint.get("input_size") != INPUT_SIZE:
+    if checkpoint.get("input_size") != INPUT_SIZE:
         raise ValueError("LSTM checkpoint does not use the five selected feature inputs; retrain")
     model = make_model()
     model.load_state_dict(checkpoint["state_dict"])
@@ -219,8 +300,11 @@ def predict_lstm(samples, checkpoint_bytes, fingerprint):
     with torch.inference_mode():
         for offset in range(0, len(samples), 32):
             batch = samples[offset:offset+32]
-            x = _transform(_raw_inputs(batch, checkpoint["selected_lasso_features"]), checkpoint["preprocessing"])
-            probabilities = torch.sigmoid(model(torch.tensor(x, dtype=torch.float32))).tolist()
+            raw, lengths, version = _raw_inputs(batch, checkpoint["selected_lasso_features"])
+            if checkpoint.get("input_version") != version:
+                raise ValueError("LSTM checkpoint uses a different feature window format; retrain")
+            x = _transform(raw, checkpoint["preprocessing"])
+            probabilities = torch.sigmoid(model(torch.as_tensor(x), torch.as_tensor(lengths))).tolist()
             for sample, probability in zip(batch, probabilities):
                 if not np.isfinite(probability):
                     raise ValueError("LSTM produced a non-finite probability")

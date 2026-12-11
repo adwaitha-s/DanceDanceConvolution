@@ -157,18 +157,22 @@ def open_video(video_path) -> cv2.VideoCapture:
 def _reencode_h264(raw_path: Path, final_path: Path) -> Path:
     """Re-encode to H.264/yuv420p with ffmpeg so browsers can play it inline.
 
-    Falls back to the raw (mp4v) file if ffmpeg isn't available. On macOS the
-    VideoToolbox hardware encoder is used: this re-encode dominates render time
-    for both the pose-tracking and composite overlays, and libx264 pegs every
-    core for it even at `veryfast` (~10x the CPU of the hardware encoder on 4K
-    footage). libx264 `veryfast` remains the fallback -- this is a preview/debug
-    video rather than something delivered for distribution.
+    Use the bundled FFmpeg if there is no system executable on PATH. On macOS,
+    prefer the VideoToolbox hardware encoder when the system FFmpeg supports it.
     """
-    if shutil.which("ffmpeg") is None:
-        raw_path.replace(final_path)
-        return final_path
-    base = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(raw_path)]
-    tail = ["-pix_fmt", "yuv420p", str(final_path)]
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        try:
+            from imageio_ffmpeg import get_ffmpeg_exe
+
+            ffmpeg = get_ffmpeg_exe()
+        except (ImportError, RuntimeError) as exc:
+            raise RuntimeError(
+                "Browser-playable overlays require FFmpeg. Install the project dependencies "
+                "or make FFmpeg available on PATH."
+            ) from exc
+    base = [ffmpeg, "-y", "-loglevel", "error", "-i", str(raw_path)]
+    tail = ["-pix_fmt", "yuv420p", "-movflags", "+faststart", str(final_path)]
     done = False
     if _has_videotoolbox():
         done = subprocess.run(base + ["-c:v", "h264_videotoolbox", "-q:v", "55"] + tail).returncode == 0

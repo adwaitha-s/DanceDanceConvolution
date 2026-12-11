@@ -14,6 +14,10 @@ def matrix(records):
                         else np.nan for fid in PREDICTOR_IDS] for r in records], float)
 
 
+def _usable_columns(x):
+    return np.flatnonzero(np.sum(np.isfinite(x), axis=0) >= 2)
+
+
 def _prepare(x):
     """Fit median imputation and standardization on this training fold only."""
     medians = np.array([np.median(column[np.isfinite(column)])
@@ -49,7 +53,7 @@ def _lasso(x, y, alpha):
     return coef, float(y.mean())
 
 
-def _folds(groups):
+def video_folds(groups):
     """Balance whole videos among up to five folds; never split one video's tracks."""
     names, counts = np.unique(groups, return_counts=True)
     fold_groups = [[] for _ in range(min(5, len(names)))]
@@ -72,12 +76,12 @@ def fit_lasso(records):
     if len(set(groups)) < 2:
         raise ValueError("LASSO needs reviewed tracks from at least two videos")
     x = matrix(records)
-    usable = np.flatnonzero(np.sum(np.isfinite(x), axis=0) >= 2)
+    usable = _usable_columns(x)
     if len(usable) < 5:
         raise ValueError("Fewer than five measurable pose features")
     x = x[:, usable]
 
-    folds = list(_folds(groups))
+    folds = list(video_folds(groups))
     candidates = []
     for alpha in np.geomspace(.3, .00001, 24):
         losses = []
@@ -114,6 +118,27 @@ def fit_lasso(records):
     }
 
 
+def recover_ranking_weights(records, model):
+    """Recover the original full fit at the saved alpha and verify its selection."""
+    if (not model or not records or len(records) != model.get("reviewed_tracks")
+            or sorted({record["run"] for record in records}) != model.get("runs")
+            or model.get("alpha") is None):
+        return None
+    x = matrix(records)
+    usable = _usable_columns(x)
+    if len(usable) < 5:
+        return None
+    y = np.asarray([record["label"] for record in records], int)
+    standardized, _, _, _ = _prepare(x[:, usable])
+    coefficients, _ = _lasso(standardized, y, model["alpha"])
+    ids = [PREDICTOR_IDS[index] for index in usable]
+    order = np.argsort(-np.abs(coefficients), kind="stable")[:5]
+    if ([ids[index] for index in order] != model["feature_ids"]
+            or not np.allclose(coefficients[order], model["ranking_coefficients"], rtol=1e-7, atol=1e-9)):
+        return None
+    return dict(zip(ids, coefficients.tolist()))
+
+
 def score(row, model):
     values = np.asarray([row["values"].get(fid) if row["values"].get(fid) is not None
                          else np.nan for fid in model["feature_ids"]], float)
@@ -122,3 +147,31 @@ def score(row, model):
     result = float(z @ model["coefficient"] + model["intercept"])
     return {"score": result, "predicted_label": "dancer" if result >= .5 else "non_dancer",
             "contributions": (z * model["coefficient"]).tolist()}
+
+
+def fit_calibration(records, model):
+    """Fit a monotone logistic mapping from the linear score to dancer probability."""
+    from scipy.optimize import minimize
+    from scipy.special import expit
+
+    x = np.asarray([score(row, model)["score"] - .5 for row in records])
+    y = np.asarray([row["label"] for row in records])
+
+    def loss(parameters):
+        intercept, slope = parameters
+        logits = intercept + slope * x
+        residual = expit(logits) - y
+        penalty = .001
+        return (float(np.mean(np.logaddexp(0, logits) - y * logits) + penalty * slope**2),
+                [residual.mean(), (residual * x).mean() + 2 * penalty * slope])
+
+    result = minimize(loss, [0., 1.], jac=True, bounds=[(None, None), (0., None)])
+    if not result.success:
+        raise ValueError(f"LASSO probability calibration failed: {result.message}")
+    return dict(zip(("intercept", "slope"), result.x.tolist()))
+
+
+def dancer_probability(linear_score, calibration):
+    from scipy.special import expit
+
+    return float(expit(calibration["intercept"] + calibration["slope"] * (linear_score - .5)))

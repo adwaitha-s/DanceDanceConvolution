@@ -62,7 +62,7 @@ overview.getRange('E3:F4').values = [['Updated (UTC)', state.updated_at || null]
 overview.getRange('F3:H3').merge();
 overview.getRange('F3').setNumberFormat('yyyy-mm-dd hh:mm:ss');
 overview.getRange('A9:H10').merge();
-overview.getRange('A9').values = [['Only the first 15 fully validated video runs enter this cohort. LASSO selects five pose features; the LSTM uses those five signals for dancer probability. After the cohort is trained, this registry remains frozen.']];
+overview.getRange('A9').values = [['The first 15 fully validated videos form the training cohort. The dancer predictor blends calibrated LASSO and LSTM probabilities. See Blend history for the weights used before and after each review.']];
 overview.getRange('A9:H10').format.wrapText = true;
 overview.getRange('A9:H10').format.fill = pale;
 header(overview, 12, ['Rank', 'Selected feature', 'Feature id', 'LASSO ranking weight', 'Five-input coefficient', 'Direction']);
@@ -77,7 +77,7 @@ overview.getRange('D13:E17').setNumberFormat('0.0000');
 overview.getRange('B13:C17').format.wrapText = true;
 overview.getRange('A13:F17').format.rowHeight = 34;
 overview.getRange('A19:H20').merge();
-overview.getRange('A19').values = [['LASSO selects the five features listed above. The LSTM uses those five measurements in nine overlapping 3-second windows within the middle 5 seconds. Reviewed dancer/non_dancer labels are the training targets.']];
+overview.getRange('A19').values = [['LASSO selects the five features listed above. The LSTM uses those same measurements from each track’s usable pose windows. Reviewed dancer/non_dancer labels are the training targets.']];
 overview.getRange('A19:H20').format.wrapText = true;
 overview.getRange('A22:H23').merge();
 overview.getRange('A22').values = [[`LSTM fit: ${state.lstm_runs?.length || 0} validated videos and ${state.lstm_samples || 0} usable reviewed sequences. The model updates until 15 validated videos are enrolled. No independent test accuracy is reported.`]];
@@ -92,6 +92,25 @@ const runRows = Array.from({length: state.target}, (_, i) => {
 write(overview, 26, runRows);
 widths(overview, [['A',24],['B',44],['C',23],['D',25],['E',18],['F',18],['G',30],['H',18]]);
 overview.freezePanes.freezeRows(1);
+
+const inventory = base('Pose feature inventory', 6);
+title(inventory, 'Pose feature inventory', 6);
+inventory.getRange('A3:F4').merge();
+write(inventory, 3, [['Ranking coefficients come from the full LASSO candidate fit. Five-input coefficients come from the refit used for prediction. See Status for features outside the fit or with unavailable coefficients.']]);
+inventory.getRange('A3:F4').format.wrapText = true;
+inventory.getRange('A3:F4').format.fill = pale;
+const inventoryRows = payload.feature_inventory.map(feature => [
+  feature.name, feature.category, feature.id, feature.ranking_coefficient,
+  feature.model_coefficient, feature.status,
+]);
+table(inventory, 6, ['Feature', 'Domain type', 'Feature id', 'LASSO ranking coefficient',
+  'Five-input coefficient', 'Status'], inventoryRows, 'PoseFeatureInventory');
+inventory.tables.getItem('PoseFeatureInventory').showFilterButton = true;
+inventory.getRange(`D7:E${6 + inventoryRows.length}`).setNumberFormat('0.000000');
+widths(inventory, [['A',45],['B',37],['C',45],['D',23],['E',23],['F',33]]);
+inventory.getRange(`A7:F${6 + inventoryRows.length}`).format.wrapText = true;
+inventory.getRange(`A7:F${6 + inventoryRows.length}`).format.rowHeight = 34;
+inventory.freezePanes.freezeRows(6);
 
 const lstm = base('LSTM predictions', 8);
 title(lstm, 'LSTM dancer predictions');
@@ -114,6 +133,41 @@ if (predictionRows.length) {
 }
 widths(lstm, [['A',28],['B',12],['C',22],['D',22],['E',22],['F',43],['G',45],['H',36]]);
 lstm.freezePanes.freezeRows(6); lstm.freezePanes.freezeColumns(2);
+
+const blend = base('Blend history', 8);
+title(blend, 'LASSO and LSTM blend by clip');
+const ensemble = model?.ensemble;
+write(blend, 3, [
+  ['Current LASSO weight', ensemble?.lasso_weight ?? null, 'Current LSTM weight', ensemble?.lstm_weight ?? null],
+  ['Rolling accuracy', ensemble?.rolling_accuracy ?? null, 'Fixed 50/50 accuracy', ensemble?.equal_weight_accuracy ?? null],
+]);
+blend.getRange('B3:B4').setNumberFormat('0.0%');
+blend.getRange('D3:D4').setNumberFormat('0.0%');
+blend.getRange('A6:H7').merge();
+write(blend, 6, [['Every clip is scored with models and blend weights fitted on earlier reviews. Accuracy compares the same tracks that have both probabilities. The weights after review apply to the next clip.']]);
+blend.getRange('A6:H7').format.wrapText = true;
+const blendRuns = runs.filter(r => r.blend_review);
+table(blend, 9, ['Clip', 'Run', 'LASSO used', 'LSTM used', 'Paired tracks', 'LASSO after review', 'LSTM after review', 'Review note'],
+  blendRuns.map(r => {
+    const review = r.blend_review;
+    return [r.index, r.run, review.lasso_weight, 1 - review.lasso_weight, review.paired_tracks,
+      review.next_lasso_weight, 1 - review.next_lasso_weight, review.note || null];
+  }), 'BlendHistory');
+if (blendRuns.length) {
+  blend.getRange(`C10:D${9 + blendRuns.length}`).setNumberFormat('0%');
+  blend.getRange(`F10:G${9 + blendRuns.length}`).setNumberFormat('0%');
+  blend.getRange(`H10:H${9 + blendRuns.length}`).format.wrapText = true;
+}
+const trackHeader = 11 + state.target;
+const blendTracks = blendRuns.flatMap(r => r.tracks.filter(t => t.blend_prediction).map(t => {
+  const p = t.blend_prediction;
+  return [r.index, r.run, t.track_id, p.lasso_probability, p.lstm_probability, p.dancer_probability,
+    p.predicted_label, t.manual_label || null];
+}));
+table(blend, trackHeader, ['Clip', 'Run', 'Track id', 'LASSO probability', 'LSTM probability', 'Blend probability', 'Predicted label', 'Reviewed label'],
+  blendTracks, 'BlendPredictions');
+if (blendTracks.length) blend.getRange(`D${trackHeader + 1}:F${trackHeader + blendTracks.length}`).setNumberFormat('0.0%');
+widths(blend, [['A',25],['B',29],['C',25],['D',24],['E',20],['F',26],['G',26],['H',53]]);
 
 const history = base('Weight history', 12);
 title(history, 'LASSO feature weight history', 12);
@@ -190,11 +244,11 @@ await fs.rm(`${temporaryWorkbook}.inspect.ndjson`, {force: true});
 if (process.env.DDC_RENDER_WORKBOOK === '1') {
   const previews = path.join(root, 'workbook_previews'); await fs.mkdir(previews,{recursive:true});
   const requested = process.env.DDC_RENDER_SHEETS?.split(',');
-  for (const name of ['LASSO features','LSTM predictions','Weight history','Predictor statistics',...Array.from({length:state.target},(_,i)=>`Run ${String(i+1).padStart(2,'0')}`)]) {
+  for (const name of ['LASSO features','Pose feature inventory','LSTM predictions','Blend history','Weight history','Predictor statistics',...Array.from({length:state.target},(_,i)=>`Run ${String(i+1).padStart(2,'0')}`)]) {
     if (requested && !requested.includes(name)) continue;
     const runIndex = name.startsWith('Run ') ? Number(name.slice(4))-1 : -1;
     const endRow = runIndex >= 0 ? Math.max(7,6+(runs[runIndex]?.tracks.length || 0)) : 55;
-    const range = name === 'LASSO features' ? `A1:H${Math.max(43, 27+state.target)}` : name === 'LSTM predictions' ? 'A1:H15' : name === 'Weight history' ? 'A1:L16' : name === 'Predictor statistics' ? 'A1:L12' : `A1:M${endRow}`;
+    const range = name === 'LASSO features' ? `A1:H${Math.max(43, 27+state.target)}` : name === 'Pose feature inventory' ? 'A1:F16' : name === 'LSTM predictions' ? 'A1:H15' : name === 'Blend history' ? `A1:H${trackHeader + 5}` : name === 'Weight history' ? 'A1:L16' : name === 'Predictor statistics' ? 'A1:L12' : `A1:M${endRow}`;
     const preview = await wb.render({sheetName:name,range,scale:1,format:'png'});
     await fs.writeFile(path.join(previews,`${name}.png`),new Uint8Array(await preview.arrayBuffer()));
   }

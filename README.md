@@ -126,11 +126,16 @@ current dancer/non_dancer label for every merged track**. Analyzed but
 unreviewed runs wait for validation and do not count toward the 15. The
 reviewed videos are used for rolling training: as enough labeled examples
 become available, each newly validated run refits LASSO and the LSTM using
-the eligible cohort. When the fifteenth validated run completes a successful
-fit, the models are frozen. Later videos use the fitted models to predict
-dancers from their saved merged tracks; they do not add training records or
-change model weights. Saved identity merge reviews can continue to improve
-track association independently.
+the eligible cohort. The dancer predictor starts at 50% LASSO and 50% LSTM once
+both models can score a track. After each clip review, the blend is updated for
+the next clip using predictions made with models trained only on earlier
+clips. It picks the weight with the highest cumulative reviewed accuracy at a
+0.5 threshold. For equal accuracy, it uses the smaller squared probability
+error against the reviewed labels, then the weight closest to 50/50. Each model
+keeps at least 5% weight. Clips without paired probabilities leave the blend
+unchanged. When the fifteenth validated run completes a successful fit, the
+models and updated blend are frozen for later videos. Saved identity merge
+reviews can continue to improve track association independently.
 
 Start or inspect the cohort through the app or CLI:
 
@@ -139,13 +144,31 @@ python -m ddc.training arm
 python -m ddc.training status
 python -m ddc.training refresh
 python -m ddc.training export
+python -m ddc.training export-evaluation
 python -m ddc.training backup --output backups/lasso-lstm-training.sqlite3
 ```
+
+`python -m ddc.training fit-ensemble` upgrades an earlier frozen model by
+replaying the same 15 saved reviews in order and publishing the refitted
+LSTM and rolling blend.
 
 `arm` excludes runs that already existed before the cohort was armed.
 Reopening a run never consumes another slot. The CLI also supports
 `import-review --workbook edited_registry.xlsx` for workbook label
 reviews. `--runs-dir` and `DDC_RUNS_DIR` select the run directory.
+
+### Predictor evaluation
+
+Post-cohort runs record frozen predictions in `runs/predictor_evaluation.xlsx`
+as the **Dancers** checklist opens, or when tracking finishes for MediaPipe.
+Runs with zero persistent tracks still get a worksheet. **Save reviewed labels**
+adds the reference labels and accuracy metrics. The workbook counts only
+post-training runs. Each run has a tab with one row per track, three dancer
+probabilities, and probability statistics by predicted and reviewed label.
+For example, a non-dancer prediction with an 8% score has an 8% estimated chance
+of being a dancer. A missing LSTM score stays blank and the weighted predictor
+uses the LASSO probability for that track. The export command rebuilds the
+workbook from saved runs and reviews using the frozen training snapshot.
 
 ### Feature labels and model inputs
 
@@ -159,16 +182,18 @@ LASSO uses standardized pose feature values and human reviewed labels
 (`dancer=1`, `non_dancer=0`). It chooses five nonzero coefficients by
 video grouped cross validation. The registry labels each selected feature
 and shows its coefficient and direction: positive means **more dancer-like**
-as that feature rises; negative means **more non-dancer-like**. The LASSO
-linear score is not a calibrated dancer probability.
+as that feature rises; negative means **more non-dancer-like**. A logistic
+calibration maps the LASSO linear score to dancer probability using earlier
+reviewed labels.
 
 The LSTM receives exactly those five selected feature measurements in the
-same order, measured in nine overlapping windows of the middle five seconds
-of each usable track. Its input shape is `(tracks, 9, 5)`. Missing value
-medians and standardization come from reviewed training windows and are
-reused at prediction. The LSTM outputs the dancer label and its probability.
-Sequences with insufficient pose coverage or long tracking gaps are marked
-unavailable. LASSO scores and coefficients do not enter the LSTM tensor.
+same order. It uses non-overlapping three-second windows across each track's
+usable poses throughout the video. Windows stop at tracking gaps, and short
+segments can use partial windows. Missing value medians and standardization
+come from reviewed training windows and are
+reused at prediction. The LSTM outputs a dancer probability. If a track has
+insufficient pose coverage for the LSTM, the predictor uses the calibrated
+LASSO probability. LASSO scores and coefficients do not enter the LSTM tensor.
 
 The GUI predicts against the currently merged track IDs. A saved human
 review provides training labels only while the 15 run cohort is still open.
@@ -183,7 +208,9 @@ prediction snapshots. `runs/lasso_lstm_registry.xlsx` is the inspection
 workbook for the 15 enrolled, validated runs. It shows the labeled LASSO
 top five, feature weights, reviewed labels, and LSTM dancer predictions and
 probabilities. It is a generated export of SQLite and can be rebuilt with
-`python -m ddc.training export`. There is no separate dancer feature registry.
+`python -m ddc.training export`. The **Blend history** sheet shows weights
+before and after each clip review, component probabilities, and rolling
+accuracy beside the fixed 50/50 baseline on the same paired tracks.
 
 Raw source video, `tracking.jsonl`, merge files, and feature sequence arrays
 remain in their run folders. Model artifacts and sequence caches are stored
