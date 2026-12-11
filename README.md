@@ -22,6 +22,38 @@ outside `./runs`. `ffmpeg` on `PATH` enables browser compatible H.264 overlays.
 The detector weights download on first use. Use one running app per run
 directory, especially when the SQLite database is synced by OneDrive.
 
+## Timestamped video evaluation
+
+To run the evaluation app on its own, install its dependencies and start it from the project root.
+
+```powershell
+python -m pip install -r evaluation/requirements.txt
+python evaluation/evaluation.py
+```
+
+Open the local URL printed by the launcher (normally `http://127.0.0.1:7861`).
+A repeat launch prints the running app’s URL. If another program is using the
+default port, the launcher selects an available port. Choose **Upload video**
+or select a saved video from **Previous Runs** to display its first frame.
+Use the left and right arrow keys to step one frame at a time. Type a note and
+select **Save comment**. The timestamp stays on the frame where you began typing.
+Click a note's timestamp or its timeline marker to revisit that frame.
+
+Each upload creates a separate `evaluation/run-*/` folder containing the original
+video, playback preview, frame index, run details, and `notes.csv`. Videos the
+dance app already analyzed are listed under **From the dance app** in **Previous
+Runs** (from `DDC_RUNS_DIR`, default `./runs`). Opening one reviews that same video
+without copying it: only a preview is made, the review is linked to the app run,
+and every reviewer's notes for that video go into one `notes.csv`.
+
+Enter your name before saving notes; it's remembered in this browser. Each note can
+also name a **Dancer** (Dancer 1…N from the app run's reviewed labels, Whole group,
+or any text) and a **Category** (Arms, Legs, Torso and Head match the app's body
+regions; also Timing, Spacing, Whole body, Other). Notes can be edited or deleted;
+an edit keeps the original reviewer. The CSV columns are `timestamp, comment, frame
+(starting at 1), id, reviewer, dancer, category, app_run`. Older CSVs without the new
+columns still open. Use **Download CSV** to get a copy.
+
 ## Video and GUI workflow
 
 1. **Video:** Upload a video and select YOLO, RTMW, or MediaPipe; click
